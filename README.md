@@ -1,4 +1,4 @@
-![](https://github.com/freezzorg/SQLManager/blob/master/static/favicon.png)
+![SQLManager](static/favicon.png)
 # SQLManager
 > Проект создан при помощи ~~смекалки и деатомайзера 7-й серии~~ чат-бота Gemini.
 ------------
@@ -163,7 +163,7 @@ sudo nano /etc/logrotate.d/sqlmanager
 ```yaml
 # Настройки подключения к SQL Server
 mssql:
-  server: "USQL1" # Имя тестового сервера 
+  server: "USQL1" # Имя тестового сервера
   port: 1433
   user: "sa" # Имя пользователя SQL
   password: "Jc/x2no@" # Пароль SQL
@@ -201,7 +201,7 @@ app:
     - "test_upp_forbitrix24"
     - "wms"
 
-# Белый список IP-адресов/хостов для доступа к веб-интерфейсу 
+# Белый список IP-адресов/хостов для доступа к веб-интерфейсу
 whitelist:
   - "127.0.0.1"
   - "10.10.100.40"
