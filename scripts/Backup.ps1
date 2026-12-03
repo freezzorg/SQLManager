@@ -25,9 +25,25 @@ Param (
     [switch]$confirm     # оставлен для совместимости со старыми заданиями, не используется
 )
 
-Import-Module DBATools -ErrorAction Stop
-. (Join-Path $PSScriptRoot 'BackupCommon.ps1')
-$null = Import-BackupSettings
+# Без цветовых escape-последовательностей в выводе (иначе в истории SQL Server Agent видны [32;1m и т.п.)
+if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
+
+# Запуск: модуль, общие функции, настройки. Ошибку на этом этапе нельзя записать в обычный лог
+# (его путь - в настройках), поэтому она пишется в поток ошибок (попадает в историю задания
+# SQL Server Agent / Планировщика) и в backup-startup-errors.log рядом со скриптом.
+try {
+    Import-Module DBATools -ErrorAction Stop
+    . (Join-Path $PSScriptRoot 'BackupCommon.ps1')
+    $null = Import-BackupSettings
+} catch {
+    $startupError = "[$(Get-Date -Format 'dd.MM.yyyy HH:mm:ss')]: Backup.ps1 не запущен (база '$Db', тип '$type', " +
+                    "пользователь $env:USERDOMAIN\$env:USERNAME, PowerShell $($PSVersionTable.PSVersion)): $_"
+    # SQL Server Agent (шаг CmdExec) сохраняет в истории только стандартный вывод, поэтому пишем и туда
+    [Console]::Out.WriteLine($startupError)
+    [Console]::Error.WriteLine($startupError)
+    try { Add-Content -LiteralPath (Join-Path $PSScriptRoot 'backup-startup-errors.log') -Value $startupError -Encoding utf8 } catch { }
+    exit 1
+}
 
 ######################################################################
 
@@ -146,7 +162,9 @@ try {
     try {
         $null = Invoke-DbBackup -Db $Db -Type $type
     } catch {
-        $exitCode = 1   # ошибка уже записана в лог и отправлена в Telegram
+        # Ошибки самого BACKUP уже записаны в Invoke-DbBackup; здесь фиксируем любые, с местом возникновения
+        WriteLog "Бэкап $type базы $Db не выполнен: $_ ($($_.InvocationInfo.PositionMessage -replace '\s+', ' '))"
+        $exitCode = 1
     }
 
     # Удаляем старые бэкапы и связанные метаданные, если задан флаг (и только после успешного бэкапа)
@@ -161,7 +179,7 @@ try {
         WriteLog "Удаление старых бэкапов завершено (база $Db, хранение $daysToKeep дней)"
     }
 } catch {
-    WriteLog "Ошибка выполнения скрипта для базы ${Db}: $_"
+    WriteLog "Ошибка выполнения скрипта для базы ${Db}: $_ ($($_.InvocationInfo.PositionMessage -replace '\s+', ' '))"
     Send-Telegram 'DISASTER' "Ошибка выполнения Backup.ps1 для базы ${Db}: $($_.Exception.Message)"
     $exitCode = 1
 } finally {

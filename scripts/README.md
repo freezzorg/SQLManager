@@ -86,9 +86,9 @@ pwsh Backup.ps1 -Db master -type Full -delete
 ## Restore-Production.ps1
 
 ```
-pwsh .\Restore-Production.ps1 -Db enterprise -StopAt '2026-12-03 14:30:00' -WhatIf   # план, без изменений
-pwsh .\Restore-Production.ps1 -Db enterprise -StopAt '2026-12-03 14:30:00'           # восстановить на момент
-pwsh .\Restore-Production.ps1 -Db enterprise -Latest                                 # на текущий момент
+pwsh .\Restore-Production.ps1 -Database enterprise -StopAt '2026-12-03 14:30:00' -WhatIf   # план, без изменений
+pwsh .\Restore-Production.ps1 -Database enterprise -StopAt '2026-12-03 14:30:00'           # восстановить на момент
+pwsh .\Restore-Production.ps1 -Database enterprise -Latest                                 # на текущий момент
 ```
 
 Порядок действий скрипта:

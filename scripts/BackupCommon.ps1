@@ -34,6 +34,12 @@ function Import-BackupSettings {
     if (-not $s.ContainsKey('FullOnBrokenChain'))     { $s.FullOnBrokenChain = $true }
     if (-not $s.ContainsKey('LockTimeoutMinutes'))    { $s.LockTimeoutMinutes = 180 }
     if (-not $s.ContainsKey('RestoreLockMaxHours'))   { $s.RestoreLockMaxHours = 12 }
+    # Доверять сертификату SQL Server (самоподписанному или выданному внутренним ЦС, которому
+    # не доверяет компьютер). Действует только на время работы скрипта и не зависит от того,
+    # под какой учётной записью он запущен.
+    if ($s.TrustServerCertificate) {
+        Set-DbatoolsConfig -FullName sql.connection.trustcert -Value $true | Out-Null
+    }
     $script:Settings = $s
     return $s
 }
@@ -192,7 +198,7 @@ function Read-Metadata([string]$BackupDir) {
     if (-not (Test-Path -LiteralPath $f)) { return @() }
     $raw = Get-Content -LiteralPath $f -Raw -Encoding utf8
     if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
-    $items = @($raw | ConvertFrom-Json)
+    $items = @($raw | ConvertFrom-Json | ForEach-Object { $_ })   # разворачиваем массив при любой версии PowerShell
     return @($items | Where-Object { $_ -and $_.FileName } | ForEach-Object { ConvertTo-MetaEntry $_ })
 }
 
@@ -204,7 +210,7 @@ function Save-Metadata([string]$BackupDir, [object[]]$Metadata) {
                Sort-Object -Property Start, FileName)
     $json = ConvertTo-Json -InputObject $items -Depth 5
     [System.IO.File]::WriteAllText($tmp, $json, [System.Text.UTF8Encoding]::new($false))
-    Move-Item -LiteralPath $tmp -Destination $f -Force
+    [System.IO.File]::Move($tmp, $f, $true)   # замена существующего файла одной операцией
 }
 
 # Читает заголовок файла бэкапа (RESTORE HEADERONLY), включая идентификаторы веток восстановления
@@ -314,10 +320,13 @@ function Test-BackupChain {
 # Вызывать под блокировкой Enter-DbLock. Возвращает запись метаданных (для системных баз - $null).
 function Invoke-DbBackup {
     param(
-        [Parameter(Mandatory)][string]$Db,
-        [Parameter(Mandatory)][ValidateSet('Full', 'Differential', 'Log')][string]$Type,
+        # Без [Parameter(...)]: иначе функция становится расширенной и получает общий параметр
+        # -Debug с псевдонимом -db, который конфликтует с -Db
+        [string]$Db,
+        [ValidateSet('Full', 'Differential', 'Log')][string]$Type,
         [string]$Reason = ''
     )
+    if (-not $Db -or -not $Type) { throw 'Invoke-DbBackup: не заданы -Db и -Type' }
     $s   = $script:Settings
     $dir = Get-BackupDir $Db
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }

@@ -7,6 +7,10 @@
     ServerName  = 'MSSQL2'
     SqlInstance = 'MSSQL2\MSSQLSERVER'
 
+    # Доверять сертификату SQL Server при подключении (DBATools 2.x по умолчанию проверяет его).
+    # Нужно, если сертификат самоподписанный или выдан ЦС, которому компьютер не доверяет.
+    TrustServerCertificate = $true
+
     # Корневой каталог бэкапов: бэкапы базы лежат в <BackupRoot>\<база>
     BackupRoot  = '\\veeamsrv.kcep.local\backup$\mssql'
 

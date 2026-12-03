@@ -2,9 +2,9 @@
 ######################################################################
 # Восстановление РАБОЧЕЙ базы из бэкапов, сделанных Backup.ps1, с сохранением цепочки бэкапов.
 #
-#   pwsh .\Restore-Production.ps1 -Db enterprise -StopAt '2026-12-03 14:30:00' -WhatIf   # только показать план
-#   pwsh .\Restore-Production.ps1 -Db enterprise -StopAt '2026-12-03 14:30:00'           # восстановить на момент
-#   pwsh .\Restore-Production.ps1 -Db enterprise -Latest                                 # пересоздать базу на текущий момент
+#   pwsh .\Restore-Production.ps1 -Database enterprise -StopAt '2026-12-03 14:30:00' -WhatIf   # только показать план
+#   pwsh .\Restore-Production.ps1 -Database enterprise -StopAt '2026-12-03 14:30:00'           # восстановить на момент
+#   pwsh .\Restore-Production.ps1 -Database enterprise -Latest                                 # пересоздать базу на текущий момент
 #
 # Что делает скрипт:
 #   1. Подбирает цепочку (полный -> дифференциальный -> журналы) по backup_metadata.json
@@ -19,7 +19,7 @@
 #   7. Сообщает о каждом шаге в лог и Telegram.
 #
 # Параметры:
-#   -Db         имя базы (как для Backup.ps1)
+#   -Database   имя базы (как -Db для Backup.ps1)
 #   -StopAt     момент восстановления, формат 'yyyy-MM-dd HH:mm:ss' (местное время сервера)
 #   -Latest     восстановить на текущий момент (после бэкапа хвоста журнала)
 #   -NoTailLog  не делать бэкап хвоста журнала (если база повреждена и бэкап хвоста невозможен).
@@ -29,7 +29,8 @@
 ######################################################################
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High', DefaultParameterSetName = 'PointInTime')]
 Param (
-    [Parameter(Mandatory)][string]$Db,
+    # Не -Db: у скрипта с [CmdletBinding] есть общий параметр -Debug с псевдонимом -db
+    [Parameter(Mandatory)][string]$Database,
     [Parameter(Mandatory, ParameterSetName = 'PointInTime')][datetime]$StopAt,
     [Parameter(Mandatory, ParameterSetName = 'Latest')][switch]$Latest,
     [switch]$NoTailLog
@@ -39,7 +40,7 @@ Import-Module DBATools -ErrorAction Stop
 . (Join-Path $PSScriptRoot 'BackupCommon.ps1')
 $null = Import-BackupSettings
 
-$Db = Resolve-DbName $Db
+$Db = Resolve-DbName $Database
 if (Test-SystemDb $Db) { throw "Скрипт не предназначен для системных баз ($Db)" }
 $BackupDir = Get-BackupDir $Db
 $Instance  = $Settings.SqlInstance
