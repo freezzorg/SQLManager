@@ -1,11 +1,11 @@
 Package: sqlmanager
-Version: 1.5.16
+Version: 1.5.17
 Section: utils
 Priority: optional
 Architecture: amd64
 Depends: 
 Maintainer: KulikovVM
-Installed-Size: 8171
+Installed-Size: 8749
 Description: Web application for managing SQL Server databases
  SQLManager is a web application for managing SQL Server databases,
  allowing to perform restore and backup operations through a simple web interface.
