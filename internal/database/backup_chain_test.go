@@ -228,3 +228,23 @@ func TestRealMetadata(t *testing.T) {
 			len(p.Chain), p.Chain[0].FileName, p.Chain[len(p.Chain)-1].FileName)
 	}
 }
+
+func TestOverallPercent(t *testing.T) {
+	// полный 800, дифф 150, два журнала по 25: прогресс пропорционален размеру
+	p := &RestoreProgress{TotalFiles: 4, fileSizes: []int64{800, 150, 25, 25}}
+	cases := []struct {
+		idx  int
+		pct  float64
+		want int
+	}{{0, 0, 0}, {0, 50, 40}, {1, 0, 80}, {1, 100, 95}, {3, 100, 100}}
+	for _, c := range cases {
+		if got := p.overallPercent(c.idx, c.pct); got != c.want {
+			t.Errorf("overallPercent(%d, %v) = %d, ожидалось %d", c.idx, c.pct, got, c.want)
+		}
+	}
+	// без размеров - равные доли
+	q := &RestoreProgress{TotalFiles: 4}
+	if got := q.overallPercent(2, 50); got != 62 {
+		t.Errorf("без размеров: %d", got)
+	}
+}

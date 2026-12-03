@@ -201,6 +201,11 @@ func (h *AppHandlers) HandleStartRestore(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Тестовую базу не стоит называть именем рабочей (каталог бэкапов с таким именем есть на шаре)
+	if fi, err := os.Stat(filepath.Join(h.AppConfig.SMBShare.LocalMountPoint, req.NewDBName)); err == nil && fi.IsDir() {
+		logging.LogWebInfo(fmt.Sprintf("ВНИМАНИЕ: база '%s' восстанавливается под именем рабочей базы. Тестовые базы лучше называть иначе (например, '%s_test').", req.NewDBName, req.NewDBName))
+	}
+
 	var restoreTime *time.Time
 	if req.RestoreDateTime != "" {
 		t, err := parseRestoreDateTime(req.RestoreDateTime)
@@ -314,7 +319,7 @@ func (h *AppHandlers) HandleGetRestoreProgress(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	progress := database.GetRestoreProgress(dbName)
+	progress := database.GetRestoreProgress(h.DB, dbName)
 	if progress == nil {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(&database.RestoreProgress{Status: "not_found"})

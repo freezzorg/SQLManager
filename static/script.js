@@ -495,6 +495,15 @@ document.addEventListener('DOMContentLoaded', () => {
     let selectedDatabase = null;
 
     const restoreProgressPollingInterval = 3000; // Интервал опроса прогресса в мс
+
+    // Длительность операции в виде ЧЧ:ММ:СС или ММ:СС
+    const formatElapsed = (seconds) => {
+        if (typeof seconds !== 'number' || seconds < 0) return '';
+        const h = Math.floor(seconds / 3600);
+        const m = String(Math.floor((seconds % 3600) / 60)).padStart(2, '0');
+        const s = String(seconds % 60).padStart(2, '0');
+        return h > 0 ? `${h}:${m}:${s}` : `${m}:${s}`;
+    };
     const activeRestorePollers = {}; // Хранит setInterval ID для каждой восстанавливаемой БД
     const activeBackupPollers = {}; // Хранит setInterval ID для каждой бэкапируемой БД
     const inProgressRestores = new Set(); // Хранит имена баз, которые находятся в процессе восстановления
@@ -1204,6 +1213,24 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
+        // Имя совпадает с именем рабочей базы (каталога бэкапов рабочего сервера)
+        const productionName = Array.from(backupSelect.options)
+            .map(o => o.value)
+            .find(name => name && name.toLowerCase() === newDbName.toLowerCase());
+        if (productionName) {
+            const proceed = confirm(
+                `Имя '${newDbName}' совпадает с именем рабочей базы '${productionName}'.\n\n` +
+                `Не называйте тестовые базы рабочими именами: их легко перепутать с рабочими ` +
+                `(в 1С, в SSMS, при настройке подключений), а ошибка может стоить данных рабочей базы.\n\n` +
+                `Рекомендуется имя вида '${newDbName}_test' или '${newDbName}_<фамилия>'.\n\n` +
+                `Всё равно продолжить с именем '${newDbName}'?`);
+            if (!proceed) {
+                newDbNameInput.focus();
+                return;
+            }
+            addLogEntry(`ВНИМАНИЕ: тестовая база восстанавливается под рабочим именем '${newDbName}'`);
+        }
+
         try {
             const response = await makeApiRequest('/api/databases');
             if (response.ok) {
@@ -1318,7 +1345,15 @@ document.addEventListener('DOMContentLoaded', () => {
         if (progress.status === 'in_progress' || progress.status === 'pending') {
             progressContainer.style.display = 'flex';
             progressBarFill.style.width = `${progress.percentage}%`;
-            progressText.textContent = `${progress.percentage}%`;
+            // Сквозной процент по всем файлам цепочки, номер файла и время с начала восстановления
+            const parts = [`${progress.percentage}%`];
+            if (progress.totalFiles > 0) {
+                parts.push(`${Math.min(progress.completedFiles + 1, progress.totalFiles)}/${progress.totalFiles}`);
+            }
+            const elapsed = formatElapsed(progress.elapsedSeconds);
+            if (elapsed) parts.push(elapsed);
+            progressText.textContent = parts.join(' · ');
+            progressContainer.title = [progress.stage, progress.currentFile].filter(Boolean).join('\n');
             statusIconSpan.innerHTML = `<i class="fas fa-sync-alt fa-spin restoring" title="Восстанавливается"></i>`;
             statusIconSpan.title = "restoring";
         } else {
@@ -1414,7 +1449,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (progress.status === 'in_progress' || progress.status === 'pending') {
             progressContainer.style.display = 'flex';
             progressBarFill.style.width = `${progress.percentage}%`;
-            progressText.textContent = `${progress.percentage}%`;
+            const elapsed = formatElapsed(progress.elapsedSeconds);
+            progressText.textContent = elapsed ? `${progress.percentage}% · ${elapsed}` : `${progress.percentage}%`;
+            progressContainer.title = progress.backupFilePath || '';
             statusIconSpan.innerHTML = `<i class="fas fa-save fa-spin backing-up" title="Создается бэкап"></i>`;
             statusIconSpan.title = "backing_up";
         } else {

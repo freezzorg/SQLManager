@@ -106,28 +106,94 @@ type BackupLogicalFile struct {
 	Type        string // DATA, LOG
 }
 
-// restoreProgress - Структура для отслеживания прогресса восстановления
+// RestoreProgress - Структура для отслеживания прогресса восстановления
 type RestoreProgress struct {
-	TotalFiles    int       `json:"totalFiles"`
-	CompletedFiles int       `json:"completedFiles"`
-	CurrentFile   string    `json:"currentFile"`
-	Percentage    int       `json:"percentage"`
-	Status        string    `json:"status"` // "pending", "in_progress", "completed", "failed", "cancelled"
-	StartTime     time.Time `json:"startTime"`
-	EndTime       time.Time `json:"endTime"`
-	Error         string    `json:"error,omitempty"`
-	CancelFunc    context.CancelFunc `json:"-"` // Функция для отмены контекста горутины
+	TotalFiles     int                `json:"totalFiles"`
+	CompletedFiles int                `json:"completedFiles"`
+	CurrentFile    string             `json:"currentFile"`
+	Percentage     int                `json:"percentage"`         // сквозной процент по всей цепочке
+	Stage          string             `json:"stage,omitempty"`    // текущий этап для пользователя
+	ElapsedSeconds int                `json:"elapsedSeconds"`     // сколько идёт операция
+	Status         string             `json:"status"`             // "pending", "in_progress", "completed", "failed", "cancelled"
+	StartTime      time.Time          `json:"startTime"`
+	EndTime        time.Time          `json:"endTime"`
+	Error          string             `json:"error,omitempty"`
+	CancelFunc     context.CancelFunc `json:"-"` // Функция для отмены контекста горутины
+
+	fileSizes []int64 // размеры файлов цепочки - вес каждого файла в общем прогрессе
 }
 
-// backupProgress - Структура для отслеживания прогресса создания бэкапа
+// BackupProgress - Структура для отслеживания прогресса создания бэкапа
 type BackupProgress struct {
-	Percentage    int       `json:"percentage"`
-	Status        string    `json:"status"` // "pending", "in_progress", "completed", "failed", "cancelled"
-	StartTime     time.Time `json:"startTime"`
-	EndTime       time.Time `json:"endTime"`
-	Error         string    `json:"error,omitempty"`
-	BackupFilePath string   `json:"backupFilePath,omitempty"` // Путь к создаваемому файлу бэкапа
-	SessionID     int       `json:"sessionID,omitempty"`      // Session ID процесса BACKUP
+	Percentage     int       `json:"percentage"`
+	ElapsedSeconds int       `json:"elapsedSeconds"`
+	Status         string    `json:"status"` // "pending", "in_progress", "completed", "failed", "cancelled"
+	StartTime      time.Time `json:"startTime"`
+	EndTime        time.Time `json:"endTime"`
+	Error          string    `json:"error,omitempty"`
+	BackupFilePath string    `json:"backupFilePath,omitempty"` // Путь к создаваемому файлу бэкапа
+	SessionID      int       `json:"sessionID,omitempty"`      // Session ID процесса BACKUP
+}
+
+// elapsedSeconds - длительность операции на текущий момент (или до завершения)
+func elapsedSeconds(start, end time.Time) int {
+	if start.IsZero() {
+		return 0
+	}
+	if end.IsZero() {
+		end = time.Now()
+	}
+	return int(end.Sub(start).Seconds())
+}
+
+// overallPercent - сквозной процент: завершённые файлы + доля текущего файла, с весом по размеру файла
+func (p *RestoreProgress) overallPercent(currentIndex int, currentFilePercent float64) int {
+	if len(p.fileSizes) == 0 {
+		if p.TotalFiles == 0 {
+			return 0
+		}
+		return int((float64(currentIndex) + currentFilePercent/100) * 100 / float64(p.TotalFiles))
+	}
+	var total, done float64
+	for i, sz := range p.fileSizes {
+		total += float64(sz)
+		if i < currentIndex {
+			done += float64(sz)
+		} else if i == currentIndex {
+			done += float64(sz) * currentFilePercent / 100
+		}
+	}
+	if total <= 0 {
+		return 0
+	}
+	return int(done * 100 / total)
+}
+
+// currentCommandPercent - percent_complete выполняющейся команды (RESTORE/BACKUP) для базы
+func currentCommandPercent(db *sql.DB, commandPrefix, dbName string) (float64, int, bool) {
+	query := `
+		SELECT r.percent_complete, r.session_id, t.text
+		FROM sys.dm_exec_requests r
+		CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t
+		WHERE r.command LIKE @p1`
+	rows, err := db.Query(query, commandPrefix+"%")
+	if err != nil {
+		return 0, 0, false
+	}
+	defer rows.Close()
+	marker := "[" + dbName + "]"
+	for rows.Next() {
+		var percent float64
+		var sessionID int
+		var text sql.NullString
+		if err := rows.Scan(&percent, &sessionID, &text); err != nil {
+			continue
+		}
+		if text.Valid && strings.Contains(text.String, marker) {
+			return percent, sessionID, true
+		}
+	}
+	return 0, 0, false
 }
 
 // Глобальная карта для хранения прогресса восстановления по имени новой БД

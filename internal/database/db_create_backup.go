@@ -140,46 +140,31 @@ func StartBackup(db *sql.DB, dbName string, smbSharePath string, ownBackupSuffix
 	return nil
 }
 
-// GetBackupProgress - Возвращает текущий прогресс создания бэкапа для указанной БД
+// GetBackupProgress - Возвращает снимок прогресса создания бэкапа для указанной БД.
+// Процент берётся из sys.dm_exec_requests выполняющейся команды BACKUP.
 func GetBackupProgress(db *sql.DB, dbName string) *BackupProgress {
 	BackupProgressesMutex.Lock()
-	defer BackupProgressesMutex.Unlock()
-
 	progress, exists := BackupProgresses[dbName]
+	running := exists && progress.Status == "in_progress"
+	BackupProgressesMutex.Unlock()
 	if !exists {
 		return nil
 	}
 
-	// Если бэкап еще не завершен, пытаемся получить процент выполнения из sys.dm_exec_requests
-	if progress.Status == "in_progress" {
-		query := `
-			SELECT r.percent_complete, r.session_id, t.text
-			FROM sys.dm_exec_requests r
-			CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t
-			WHERE r.command LIKE '%BACKUP%';
-		`
-		rows, err := db.Query(query)
-		if err != nil {
-			return progress
-		}
-		defer rows.Close()
-
-		for rows.Next() {
-			var percentComplete float64
-			var sessionID int
-			var commandText sql.NullString
-			if err := rows.Scan(&percentComplete, &sessionID, &commandText); err != nil {
-				continue
+	if running {
+		if percent, sessionID, found := currentCommandPercent(db, "BACKUP", dbName); found {
+			BackupProgressesMutex.Lock()
+			if p := int(percent); p > progress.Percentage && p < 100 {
+				progress.Percentage = p
 			}
-
-			// Проверяем, содержит ли текст команды имя целевой базы данных
-			if commandText.Valid && strings.Contains(commandText.String, fmt.Sprintf("DATABASE [%s]", dbName)) {
-				progress.Percentage = int(percentComplete)
-				progress.SessionID = sessionID
-				break
-			}
+			progress.SessionID = sessionID
+			BackupProgressesMutex.Unlock()
 		}
 	}
 
-	return progress
+	BackupProgressesMutex.Lock()
+	defer BackupProgressesMutex.Unlock()
+	snapshot := *progress
+	snapshot.ElapsedSeconds = elapsedSeconds(progress.StartTime, progress.EndTime)
+	return &snapshot
 }

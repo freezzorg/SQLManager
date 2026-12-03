@@ -65,7 +65,8 @@ li.selected { background-color: #d1e7ff; }
 }
 
 .progress-bar {
-    width: calc(100% - 90px); /* Увеличиваем ширину прогресс-бара */
+    flex: 1 1 auto; /* Занимает всё место, оставшееся после текста прогресса */
+    min-width: 60px;
     height: 10px;
     background-color: #e0e0e0;
     border-radius: 5px;

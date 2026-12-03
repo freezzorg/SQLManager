@@ -119,8 +119,9 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 	RestoreProgresses[newDBName] = &RestoreProgress{
 		Status:      "pending",
 		StartTime:   time.Now(),
-		TotalFiles:  0, // Будет обновлено после получения filesToRestore
+		TotalFiles:  len(plan.Chain),
 		CurrentFile: "Инициализация...",
+		Stage:       "Подготовка к восстановлению",
 		CancelFunc:  cancel, // Сохраняем функцию отмены
 	}
 	RestoreProgressesMutex.Unlock()
@@ -153,6 +154,8 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 		RestoreProgressesMutex.Lock()
 		if progress != nil {
 			progress.TotalFiles = len(filesToRestore)
+			progress.fileSizes = chainFileSizes(filepath.Join(smbSharePath, backupBaseName), filesToRestore)
+			progress.Stage = "Чтение списка файлов базы из бэкапа"
 		}
 		RestoreProgressesMutex.Unlock()
 
@@ -204,8 +207,9 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 			if progress != nil {
 				progress.CompletedFiles = i
 				progress.CurrentFile = filepath.Base(file.FileName)
-				if progress.TotalFiles > 0 {
-					progress.Percentage = (i * 100) / progress.TotalFiles
+				progress.Stage = fmt.Sprintf("Восстановление файла %d из %d: %s", i+1, len(filesToRestore), restoreStepTitle(file.Type))
+				if p := progress.overallPercent(i, 0); p > progress.Percentage {
+					progress.Percentage = p
 				}
 			}
 			RestoreProgressesMutex.Unlock()
@@ -273,6 +277,14 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 		logging.LogWebInfo(fmt.Sprintf("Восстановление базы '%s' успешно завершено", newDBName))
 		
 		// Переводим базу данных на модель простого восстановления
+		RestoreProgressesMutex.Lock()
+		if progress != nil {
+			progress.CompletedFiles = progress.TotalFiles
+			progress.Percentage = 99
+			progress.Stage = "Завершение: перевод в модель SIMPLE и многопользовательский режим"
+		}
+		RestoreProgressesMutex.Unlock()
+
 		alterRecoveryModelQuery := fmt.Sprintf("ALTER DATABASE [%s] SET RECOVERY SIMPLE", newDBName)
 		if _, err := db.Exec(alterRecoveryModelQuery); err != nil {
 			logging.LogError(fmt.Sprintf("Ошибка при изменении модели восстановления для базы '%s': %v", newDBName, err))
@@ -310,6 +322,7 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 			progress.Status = "completed"
 			progress.CompletedFiles = progress.TotalFiles // Все файлы завершены
 			progress.Percentage = 100
+			progress.Stage = "Восстановление завершено"
 			progress.EndTime = time.Now()
 		}
 	RestoreProgressesMutex.Unlock()
@@ -319,11 +332,61 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 	return plan, nil
 }
 
-// GetRestoreProgress - Возвращает текущий прогресс восстановления для указанной БД
-func GetRestoreProgress(dbName string) *RestoreProgress {
+// GetRestoreProgress - Возвращает снимок прогресса восстановления для указанной БД.
+// Пока идёт RESTORE, процент внутри текущего файла берётся из sys.dm_exec_requests,
+// поэтому общий процент растёт непрерывно, а не скачками после каждого файла.
+func GetRestoreProgress(db *sql.DB, dbName string) *RestoreProgress {
+	RestoreProgressesMutex.Lock()
+	progress, ok := RestoreProgresses[dbName]
+	inRestore := ok && progress.Status == "in_progress" && progress.CompletedFiles < progress.TotalFiles &&
+		progress.CurrentFile != "Инициализация..."
+	RestoreProgressesMutex.Unlock()
+	if !ok {
+		return nil
+	}
+
+	if inRestore && db != nil {
+		if filePercent, _, found := currentCommandPercent(db, "RESTORE", dbName); found {
+			RestoreProgressesMutex.Lock()
+			if p := progress.overallPercent(progress.CompletedFiles, filePercent); p > progress.Percentage && p < 100 {
+				progress.Percentage = p
+			}
+			RestoreProgressesMutex.Unlock()
+		}
+	}
+
 	RestoreProgressesMutex.Lock()
 	defer RestoreProgressesMutex.Unlock()
-	return RestoreProgresses[dbName]
+	snapshot := *progress
+	snapshot.CancelFunc = nil
+	snapshot.fileSizes = nil
+	snapshot.ElapsedSeconds = elapsedSeconds(progress.StartTime, progress.EndTime)
+	return &snapshot
+}
+
+// chainFileSizes - размеры файлов цепочки (вес файла в общем прогрессе); недоступный файл весит 1 байт
+func chainFileSizes(backupDir string, chain []BackupMetadata) []int64 {
+	sizes := make([]int64, len(chain))
+	for i, b := range chain {
+		sizes[i] = 1
+		if fi, err := os.Stat(filepath.Join(backupDir, b.FileName)); err == nil && fi.Size() > 0 {
+			sizes[i] = fi.Size()
+		}
+	}
+	return sizes
+}
+
+// restoreStepTitle - название шага для пользователя
+func restoreStepTitle(backupType string) string {
+	switch backupType {
+	case BackupTypeFull:
+		return "полный бэкап"
+	case BackupTypeDiff:
+		return "дифференциальный бэкап"
+	case BackupTypeLog:
+		return "журнал транзакций"
+	}
+	return backupType
 }
 
 // CancelRestoreProcess - Отмена восстановления

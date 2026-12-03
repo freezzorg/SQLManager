@@ -26,11 +26,15 @@ if [ -f /opt/SQLManager/config.yaml ]; then
     chmod 600 /opt/SQLManager/config.yaml
 fi
 
-# Создаем, если отсутствует, файл в /etc/smbcredentials/.veeamsrv_creds для выполнения команд монтирования
-if [ -f /etc/smbcredentials/.veeamsrv_creds ]; then
-    echo "username=user"  > /etc/smbcredentials/.veeamsrv_creds
-    echo "password=password"  > /etc/smbcredentials/.veeamsrv_creds
-    echo "domain=domain" > /etc/smbcredentials/.veeamsrv_creds
+# Создаем, если отсутствует, файл в /etc/smbcredentials/.veeamsrv_creds для выполнения команд монтирования.
+# Существующий файл (с настоящими учётными данными) не трогаем.
+mkdir -p /etc/smbcredentials
+if [ ! -f /etc/smbcredentials/.veeamsrv_creds ]; then
+    {
+        echo "username=user"
+        echo "password=password"
+        echo "domain=domain"
+    } > /etc/smbcredentials/.veeamsrv_creds
     chmod 640 /etc/smbcredentials/.veeamsrv_creds
 fi
 
@@ -41,7 +45,7 @@ fi
 chmod 750 /var/log/sqlmanager
 
 # Создаем, если отсутствует, файл в /etc/sudoers.d для выполнения команд монтирования
-if [ -f /etc/sudoers.d/sqlmanager ]; then
+if [ ! -f /etc/sudoers.d/sqlmanager ]; then
     echo "mssql ALL=(ALL) NOPASSWD: /bin/systemctl start mnt-sql_backups.mount, /bin/systemctl status mnt-sql_backups.mount" > /etc/sudoers.d/sqlmanager
     chmod 440 /etc/sudoers.d/sqlmanager
 fi

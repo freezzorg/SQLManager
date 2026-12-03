@@ -1,215 +1,134 @@
 #!/bin/bash
+#
+# Сборка deb-пакета SQLManager.
+#
+#   ./build_deb.sh           # версия вычисляется автоматически (см. ниже)
+#   ./build_deb.sh 1.6.0     # явная версия
+#
+# Сборка не меняет файлы, хранящиеся в git: пакет собирается во временном каталоге
+# build/pkgroot (build/ в .gitignore), версия и размер подставляются в копию control.
+#
+# Автоматическая версия: берётся большая из версии в debian/DEBIAN/control и версий
+# уже собранных пакетов build/sqlmanager-X.Y.Z-amd64.deb; если пакет с такой версией
+# уже есть, увеличивается patch. Чтобы перейти на новую minor/major версию,
+# поменяйте Version в debian/DEBIAN/control (например, на 1.6.0) и закоммитьте.
+#
+# Источники пакета:
+#   debian/DEBIAN/control, conffiles, postinst, prerm, postrm  - метаданные и сценарии установки
+#   sources/                                                   - systemd, logrotate
+#   config.example.yaml                                        - config.yaml пакета (без паролей)
+#   static/, исходники Go                                      - приложение
 
-# Скрипт для сборки deb-пакета SQLManager
+set -euo pipefail
+cd "$(dirname "$0")"
 
-set -e  # Прерывать выполнение при ошибках
+BUILD_DIR="build"
+PKG_ROOT="$BUILD_DIR/pkgroot"
+APP_DIR="$PKG_ROOT/opt/SQLManager"
 
 echo "Начинаем сборку deb-пакета для SQLManager..."
 
-# Функция для увеличения patch версии
-increment_patch_version() {
-    local version_file="debian/DEBIAN/control"
-    local current_version=$(grep "^Version:" "$version_file" | cut -d' ' -f2)
-    echo "Текущая версия: $current_version"
-    
-    # Разбиваем версию на части
-    IFS='.' read -ra version_parts <<< "$current_version"
-    local major="${version_parts[0]}"
-    local minor="${version_parts[1]}"
-    local patch="${version_parts[2]}"
-    
-    # Увеличиваем patch версию
-    new_patch=$((patch + 1))
-    new_version="$major.$minor.$new_patch"
-    
-    # Обновляем версию в файле control
-    sed -i "s/^Version:.*/Version: $new_version/" "$version_file"
-    
-    echo "Новая версия: $new_version"
-    echo "$new_version" > .build_version  # Сохраняем версию в файл для использования ниже
-    
-    # Обновляем версию в файле примера конфига
-    if [ -f "config.example.yaml" ]; then
-        sed -i "s/^version:.*/version: $new_version/" "config.example.yaml"
-    fi
-}
-
-# Увеличиваем patch версию перед сборкой
-increment_patch_version
-
-# Проверяем, установлен ли Go
-if ! command -v go &> /dev/null; then
+# --- Проверки ---------------------------------------------------------------
+if ! command -v go &>/dev/null; then
     echo "Go не установлен. Установите Go перед продолжением."
     exit 1
 fi
-
-# Проверяем, установлен ли dpkg-deb
-if ! command -v dpkg-deb &> /dev/null; then
-    echo "dpkg-deb не установлен. Установите dpkg-dev перед продолжением."
-    sudo apt-get update
-    sudo apt-get install -y dpkg-dev
-fi
-
-# Создаем директории для пакета
-mkdir -p debian/DEBIAN
-mkdir -p debian/opt/SQLManager
-mkdir -p debian/usr/bin
-mkdir -p debian/etc/systemd/system
-mkdir -p debian/var/log/sqlmanager
-mkdir -p debian/etc/smbcredentials
-mkdir -p debian/etc/logrotate.d
-
-# Копируем файлы приложения
-cp -r static debian/opt/SQLManager/
-# Копируем пример конфигурации (без паролей) как config.yaml пакета.
-# Это conffile: при обновлении пакета dpkg не перезапишет config.yaml, настроенный на сервере.
-if [ ! -f config.example.yaml ]; then
-    echo "Не найден config.example.yaml"
+if ! command -v dpkg-deb &>/dev/null; then
+    echo "dpkg-deb не установлен. Установите dpkg-dev: sudo apt-get install -y dpkg-dev"
     exit 1
 fi
-cp config.example.yaml debian/opt/SQLManager/config.yaml
+for f in debian/DEBIAN/control debian/DEBIAN/conffiles debian/DEBIAN/postinst debian/DEBIAN/prerm \
+         debian/DEBIAN/postrm config.example.yaml sources/sqlmanager sources/sqlmanager.service \
+         sources/mnt-sql_backups.mount; do
+    if [ ! -f "$f" ]; then
+        echo "Не найден файл $f"
+        exit 1
+    fi
+done
 
-# Копируем файл ротации лога
-cp sources/sqlmanager debian/etc/logrotate.d/
+# --- Версия -----------------------------------------------------------------
+# Сравнение версий X.Y.Z: выводит большую из двух
+max_version() {
+    printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1
+}
 
-# Копируем файлы сервисов systemd
-cp sources/mnt-sql_backups.mount debian/etc/systemd/system/
-cp sources/sqlmanager.service debian/etc/systemd/system/
+if [ $# -ge 1 ]; then
+    VERSION="$1"
+    if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Версия должна быть в формате X.Y.Z: $VERSION"
+        exit 1
+    fi
+else
+    VERSION=$(grep '^Version:' debian/DEBIAN/control | awk '{print $2}')
+    for deb in "$BUILD_DIR"/sqlmanager-*-amd64.deb; do
+        [ -e "$deb" ] || continue
+        v=$(basename "$deb" | sed -E 's/^sqlmanager-([0-9]+\.[0-9]+\.[0-9]+)-amd64\.deb$/\1/')
+        [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && VERSION=$(max_version "$VERSION" "$v")
+    done
+    if [ -e "$BUILD_DIR/sqlmanager-$VERSION-amd64.deb" ]; then
+        IFS='.' read -r major minor patch <<<"$VERSION"
+        VERSION="$major.$minor.$((patch + 1))"
+    fi
+fi
+PACKAGE="$BUILD_DIR/sqlmanager-$VERSION-amd64.deb"
+if [ -e "$PACKAGE" ]; then
+    echo "Пакет $PACKAGE уже существует. Укажите другую версию."
+    exit 1
+fi
+echo "Версия пакета: $VERSION"
 
-# Собираем приложение (создаем статическую сборку для совместимости)
+# --- Каталог сборки ---------------------------------------------------------
+rm -rf "$PKG_ROOT"
+mkdir -p "$PKG_ROOT/DEBIAN" "$APP_DIR" "$PKG_ROOT/usr/bin" "$PKG_ROOT/etc/systemd/system" \
+         "$PKG_ROOT/etc/logrotate.d" "$PKG_ROOT/etc/smbcredentials" "$PKG_ROOT/var/log/sqlmanager"
+
+# Метаданные и сценарии установки (копии, оригиналы не меняются)
+cp debian/DEBIAN/control debian/DEBIAN/conffiles debian/DEBIAN/postinst debian/DEBIAN/prerm \
+   debian/DEBIAN/postrm "$PKG_ROOT/DEBIAN/"
+chmod 755 "$PKG_ROOT/DEBIAN/postinst" "$PKG_ROOT/DEBIAN/prerm" "$PKG_ROOT/DEBIAN/postrm"
+chmod 644 "$PKG_ROOT/DEBIAN/control" "$PKG_ROOT/DEBIAN/conffiles"
+
+# Файлы приложения
+cp -r static "$APP_DIR/"
+# Пример конфигурации (без паролей) становится config.yaml пакета.
+# Это conffile: при обновлении пакета dpkg не перезапишет config.yaml, настроенный на сервере.
+cp config.example.yaml "$APP_DIR/config.yaml"
+sed -i "s/^version:.*/version: $VERSION/" "$APP_DIR/config.yaml"
+
+# systemd и logrotate
+cp sources/sqlmanager "$PKG_ROOT/etc/logrotate.d/"
+cp sources/mnt-sql_backups.mount sources/sqlmanager.service "$PKG_ROOT/etc/systemd/system/"
+
+# Сборка приложения (статическая, для совместимости)
 echo "Собираем приложение..."
-CGO_ENABLED=0 go build -ldflags="-s -w -extldflags=-static" -a -tags netgo -o debian/opt/SQLManager/sqlmanager .
+CGO_ENABLED=0 go build -ldflags="-s -w -extldflags=-static" -a -tags netgo -o "$APP_DIR/sqlmanager" .
 
-# Создаем скрипт запуска
-cat > debian/opt/SQLManager/start.sh << 'EOF'
+# Скрипты запуска
+cat >"$APP_DIR/start.sh" <<'EOF'
 #!/bin/bash
 cd /opt/SQLManager
 exec ./sqlmanager
 EOF
-
-chmod +x debian/opt/SQLManager/start.sh
-
-# Устанавливаем права доступа
-chmod +x debian/opt/SQLManager/sqlmanager
-
-# Создаем postinst скрипт (выполняется после установки)
-cat > debian/DEBIAN/postinst << 'EOF'
+cat >"$PKG_ROOT/usr/bin/sqlmanager" <<'EOF'
 #!/bin/bash
-set -e
-
-# Создаем пользователя mssql, если не существует (для монтирования)
-if ! id "mssql" &>/dev/null; then
-    useradd -r -s /bin/false mssql
-fi
-
-# Создаем директории, если не существуют
-mkdir -p /var/log/sqlmanager
-mkdir -p /mnt/sql_backups
-
-# Устанавливаем права на директории и файлы
-chown -R mssql:mssql /opt/SQLManager
-chown -R mssql:mssql /var/log/sqlmanager
-
-# Устанавливаем права: директории с rwx, файлы с rw
-find /opt/SQLManager -type d -exec chmod 755 {} \;
-find /opt/SQLManager -type f -exec chmod 644 {} \;
-
-# Делаем исполняемым основной бинарник
-chmod +x /opt/SQLManager/sqlmanager
-
-# Устанавливаем специальные права для конфигурационного файла
-if [ -f /opt/SQLManager/config.yaml ]; then
-    chmod 600 /opt/SQLManager/config.yaml
-fi
-
-# Создаем, если отсутствует, файл в /etc/smbcredentials/.veeamsrv_creds для выполнения команд монтирования
-if [ -f /etc/smbcredentials/.veeamsrv_creds ]; then
-    echo "username=user"  > /etc/smbcredentials/.veeamsrv_creds
-    echo "password=password"  > /etc/smbcredentials/.veeamsrv_creds
-    echo "domain=domain" > /etc/smbcredentials/.veeamsrv_creds
-    chmod 640 /etc/smbcredentials/.veeamsrv_creds
-fi
-
-# Устанавливаем права на лог-файл, если он существует
-if [ -f /var/log/sqlmanager/sqlmanager.log ]; then
-    chmod 640 /var/log/sqlmanager/sqlmanager.log
-fi
-chmod 750 /var/log/sqlmanager
-
-# Создаем, если отсутствует, файл в /etc/sudoers.d для выполнения команд монтирования
-if [ -f /etc/sudoers.d/sqlmanager ]; then
-    echo "mssql ALL=(ALL) NOPASSWD: /bin/systemctl start mnt-sql_backups.mount, /bin/systemctl status mnt-sql_backups.mount" > /etc/sudoers.d/sqlmanager
-    chmod 440 /etc/sudoers.d/sqlmanager
-fi
-
-# Перезагружаем systemd
-systemctl daemon-reload || true
-
-# Включаем и запускаем сервисы
-systemctl enable mnt-sql_backups.mount || true
-# systemctl start mnt-sql_backups.mount || true
-systemctl enable sqlmanager.service || true
-# systemctl start sqlmanager.service || true
-
-echo
-echo "SQLManager установлен."
-echo "!!! Пожалуйста, отредактируйте файлы: /etc/smbcredentials/.veeamsrv_creds и /opt/SQLManager/config.yaml, если устанавливаете приложение впервые !!!"
-echo "После настройки запустите службы: sudo systemctl start mnt-sql_backups.mount и sudo systemctl start sqlmanager.service или перезагрузите сервер."
+# Скрипт для запуска SQLManager
+cd /opt/SQLManager
+exec /opt/SQLManager/sqlmanager "$@"
 EOF
+chmod 755 "$APP_DIR/sqlmanager" "$APP_DIR/start.sh" "$PKG_ROOT/usr/bin/sqlmanager"
 
-# Создаем prerm скрипт (выполняется перед удалением)
-cat > debian/DEBIAN/prerm << 'EOF'
-#!/bin/bash
-set -e
-
-# Останавливаем и отключаем сервис
-systemctl stop sqlmanager.service || true
-systemctl disable sqlmanager.service || true
-
-# Удаляем файл sudoers, если он существует
-if [ -f /etc/sudoers.d/sqlmanager ]; then
-    rm -f /etc/sudoers.d/sqlmanager
-fi
-
-exit 0
-EOF
-
-# Создаем postrm скрипт (выполняется после удаления)
-cat > debian/DEBIAN/postrm << 'EOF'
-#!/bin/bash
-set -e
-
-# Удаляем файл sudoers, если он существует
-if [ -f /etc/sudoers.d/sqlmanager ]; then
-    rm -f /etc/sudoers.d/sqlmanager
-fi
-
-# Перезагружаем systemd
-systemctl daemon-reload || true
-
-exit 0
-EOF
-
-chmod +x debian/DEBIAN/postinst debian/DEBIAN/prerm debian/DEBIAN/postrm
-
-# Устанавливаем права на исполняемые файлы
-chmod +x debian/usr/bin/sqlmanager
-
-# Обновляем контрольный файл с размером пакета
-SIZE=$(du -sb debian/opt/SQLManager | cut -f1)
-if grep -q "^Installed-Size:" debian/DEBIAN/control; then
-    sed -i "s/^Installed-Size:.*$/Installed-Size: $((SIZE/1024 + 1))/" debian/DEBIAN/control
+# Версия и размер - только в копии control
+SIZE_KB=$(du -sk --exclude=DEBIAN "$PKG_ROOT" | cut -f1)
+sed -i "s/^Version:.*/Version: $VERSION/" "$PKG_ROOT/DEBIAN/control"
+if grep -q '^Installed-Size:' "$PKG_ROOT/DEBIAN/control"; then
+    sed -i "s/^Installed-Size:.*/Installed-Size: $SIZE_KB/" "$PKG_ROOT/DEBIAN/control"
 else
-    # Если строки Installed-Size нет, добавляем её перед Description
-    sed -i '/^Description:/i\Installed-Size: '"$((SIZE/1024 + 1))"'' debian/DEBIAN/control
+    sed -i "/^Description:/i Installed-Size: $SIZE_KB" "$PKG_ROOT/DEBIAN/control"
 fi
 
-# Создаем пакет
+# --- Пакет ------------------------------------------------------------------
 echo "Создаем deb-пакет..."
-NEW_VERSION=$(cat .build_version)
-dpkg-deb --build debian build/sqlmanager-$NEW_VERSION-amd64.deb
+dpkg-deb --root-owner-group --build "$PKG_ROOT" "$PACKAGE"
+rm -rf "$PKG_ROOT"
 
-echo "Сборка завершена. Пакет: sqlmanager-$NEW_VERSION-amd64.deb"
-
-# Удаляем временный файл с версией
-rm -f .build_version
+echo "Сборка завершена. Пакет: $PACKAGE"
