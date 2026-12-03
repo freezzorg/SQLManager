@@ -867,6 +867,16 @@ document.addEventListener('DOMContentLoaded', () => {
             });
 
             if (response.ok) {
+                // Сервер сообщает фактический момент восстановления (с учётом доступной цепочки бэкапов)
+                try {
+                    const result = await response.json();
+                    if (result.restorePoint) {
+                        const [d, t] = result.restorePoint.split('T');
+                        const [yy, mm, dd] = d.split('-');
+                        addLogEntry(`База '${newDbName}' будет восстановлена на ${dd}.${mm}.${yy} ${t}`);
+                    }
+                } catch (e) { /* ответ без JSON - не критично */ }
+
                 // Добавляем базу в список восстанавливаемых
                 inProgressRestores.add(newDbName);
                 
@@ -1091,7 +1101,14 @@ document.addEventListener('DOMContentLoaded', () => {
                     
                     option.value = formatDateTime(date, 'input');
                     option.textContent = `${day}.${month}.${year} ${hours}:${minutes}:${seconds}  - ${backupType}`;
-                    option.className = backupClass;
+                    // Restorable === false: цепочка бэкапов прервана, на этот момент базу не восстановить
+                    if (item.Restorable === false) {
+                        backupClass = 'backup-unavailable';
+                        option.disabled = true;
+                        option.textContent += ' (недоступно: разрыв цепочки)';
+                        option.title = 'Цепочка бэкапов прервана: нет полного бэкапа, от которого журналы непрерывно доходят до этого момента';
+                    }
+                    if (backupClass) option.className = backupClass;
                     backupEndTimesSelect.appendChild(option);
                 });
                 

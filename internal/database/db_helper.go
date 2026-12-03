@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,24 +16,40 @@ import (
 	"github.com/freezzorg/SQLManager/internal/logging"
 )
 
-// CustomTime представляет собой кастомный тип времени для формата "2006-01-02T15:04:05"
+// CustomTime - время в формате "2006-01-02T15:04:05" (местное время сервера, без часового пояса)
 type CustomTime struct {
 	time.Time
 }
 
+// Форматы, которые встречаются в backup_metadata.json (PowerShell, DBATools, Go)
+var customTimeLayouts = []string{
+	"2006-01-02T15:04:05",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02 15:04:05",
+	"2006-01-02 15:04:05.999999999",
+	time.RFC3339Nano,
+}
+
 // UnmarshalJSON реализует интерфейс json.Unmarshaler для CustomTime
 func (ct *CustomTime) UnmarshalJSON(b []byte) error {
-	// Убираем кавычки из строки JSON
-	s := strings.Trim(string(b), "\"")
-	
-	// Парсим время в формате "206-01-02T15:04:05"
-	t, err := time.Parse("2006-01-02T15:04:05", s)
-	if err != nil {
-	return fmt.Errorf("не удалось распарсить время '%s': %w", s, err)
+	s := strings.TrimSpace(string(b))
+	if s == "null" || s == `""` {
+		ct.Time = time.Time{}
+		return nil
 	}
-	
-	ct.Time = t
-	return nil
+	s = strings.Trim(s, "\"")
+
+	for _, layout := range customTimeLayouts {
+		t, err := time.Parse(layout, s)
+		if err != nil {
+			continue
+		}
+		// Сохраняем "настенное" время как есть, без перевода между часовыми поясами:
+		// время в метаданных и время, выбранное пользователем, - местное время серверов.
+		ct.Time = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
+		return nil
+	}
+	return fmt.Errorf("не удалось распарсить время '%s'", s)
 }
 
 // MarshalJSON реализует интерфейс json.Marshaler для CustomTime
@@ -79,6 +94,10 @@ type BackupMetadata struct {
 	CheckpointLSN     string     `json:"CheckpointLSN"`
 	LastLSN           string     `json:"LastLSN"`
 	IsCopyOnly        bool       `json:"IsCopyOnly"`
+	// Ветка восстановления (recovery fork) в начале и в конце бэкапа. Пишутся Backup.ps1
+	// и Build-BackupMetadata.ps1 из RESTORE HEADERONLY; в старых записях отсутствуют.
+	FirstRecoveryForkID string `json:"FirstRecoveryForkID,omitempty"`
+	RecoveryForkID      string `json:"RecoveryForkID,omitempty"`
 }
 
 // Структура для хранения логических имен файлов бэкапа (для команды MOVE)
@@ -237,13 +256,6 @@ func checkAndCreateBackupDir(dbName string, smbSharePath string) (string, error)
     }
     
     return backupDir, nil
-}
-
-// compareLSN производит лексикографическое сравнение строк (подходит для формата вида 1454000000767000081)
-func compareLSN(a, b string) int {
-	if a == b {	return 0 }
-	if a > b { return 1	}
-	return -1
 }
 
 // GetBackupLogicalFiles - Получение логических имен файлов из бэкапа (для формирования MOVE)
@@ -632,22 +644,12 @@ func SyncBackupMetadata(db *sql.DB, dbName, backupDir string) error {
 	
 	logging.LogDebug(fmt.Sprintf("Найдено файлов бэкапов: %d", len(backupFiles)))
 	
-	// Путь к файлу метаданных
-	metadataPath := filepath.Join(backupDir, "backup_metadata.json")
-	
 	// Читаем существующие метаданные
 	var existingMetadata []BackupMetadata
-	if _, err := os.Stat(metadataPath); err == nil {
-		// Файл существует, читаем его
-		data, err := os.ReadFile(metadataPath)
+	if _, err := os.Stat(filepath.Join(backupDir, metadataFileName)); err == nil {
+		existingMetadata, err = LoadBackupMetadata(backupDir)
 		if err != nil {
-			return fmt.Errorf("ошибка чтения файла метаданных: %w", err)
-		}
-		
-		if len(data) > 0 {
-			if err := json.Unmarshal(data, &existingMetadata); err != nil {
-				return fmt.Errorf("ошибка разбора JSON файла метаданных: %w", err)
-			}
+			return err
 		}
 		logging.LogDebug(fmt.Sprintf("Прочитано существующих записей метаданных: %d", len(existingMetadata)))
 	} else if !os.IsNotExist(err) {
@@ -718,19 +720,9 @@ func SyncBackupMetadata(db *sql.DB, dbName, backupDir string) error {
 		}
 	}
 	
-	// Сортируем все метаданные по времени начала бэкапа
-	sort.Slice(finalMetadata, func(i, j int) bool {
-		return finalMetadata[i].Start.Before(finalMetadata[j].Start.Time)
-	})
-	
-	// Записываем обновленные метаданные обратно в файл
-	data, err := json.MarshalIndent(finalMetadata, "", "  ")
-	if err != nil {
-		return fmt.Errorf("ошибка сериализации метаданных в JSON: %w", err)
-	}
-	
-	if err := os.WriteFile(metadataPath, data, 0644); err != nil {
-		return fmt.Errorf("ошибка записи файла метаданных: %w", err)
+	// Записываем обновленные метаданные (атомарно)
+	if err := writeBackupMetadata(backupDir, finalMetadata); err != nil {
+		return err
 	}
 	
 	logging.LogInfo(fmt.Sprintf("Файл метаданных синхронизирован для базы '%s', всего записей: %d", dbName, len(finalMetadata)))

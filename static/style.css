@@ -29,6 +29,12 @@ li.selected { background-color: #d1e7ff; }
     min-height: 178px;
 }
 
+/* Момент, на который базу восстановить нельзя (разрыв цепочки бэкапов) */
+#backup-end-times option.backup-unavailable {
+    color: #b0b0b0;
+    text-decoration: line-through;
+}
+
 .db-name {
     flex-grow: 1; /* Занимает доступное пространство */
     margin-right: 5px;

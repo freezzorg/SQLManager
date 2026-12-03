@@ -25,6 +25,9 @@ type Config struct {
         LogFile     string   `yaml:"log_file"`
         LogLevel    string   `yaml:"log_level"`
         BackupBlacklist []string `yaml:"backup_blacklist"` // Черный список бэкапов
+        // Суффикс каталога для бэкапов, создаваемых SQLManager (по умолчанию "-sqlmanager").
+        // Каталог: <local_mount_point>/<имя базы><суффикс>
+        OwnBackupSuffix string `yaml:"own_backup_suffix"`
     } `yaml:"app"`
     Whitelist []string `yaml:"whitelist"` // Белый список IP-адресов
 }

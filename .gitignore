@@ -28,3 +28,8 @@ __debug_bin*
 #
 debian/*
 !debian/DEBIAN
+# Скрипты бэкапа: настройки с токеном и рабочие данные не храним в git
+scripts/backup-settings.psd1
+scripts/backup_metadata.json
+scripts/*.json.tmp
+config.yaml

@@ -2,11 +2,8 @@ package database
 
 import (
 	"database/sql"
-	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -15,8 +12,26 @@ import (
 	"github.com/freezzorg/SQLManager/internal/utils"
 )
 
+// DefaultOwnBackupSuffix - суффикс каталога для бэкапов, которые делает SQLManager на тестовом сервере.
+// Бэкапы тестовых баз не должны попадать в каталоги бэкапов рабочих серверов: там их подхватит
+// backup_metadata.json рабочей базы, и они сломают подбор цепочки и удаление старых бэкапов.
+const DefaultOwnBackupSuffix = "-sqlmanager"
+
+// OwnBackupDirName - имя каталога (на шаре) для бэкапов базы, созданных SQLManager
+func OwnBackupDirName(dbName, suffix string) string {
+	if suffix == "" {
+		suffix = DefaultOwnBackupSuffix
+	}
+	if strings.HasSuffix(strings.ToLower(dbName), strings.ToLower(suffix)) {
+		return dbName
+	}
+	return dbName + suffix
+}
+
 // StartBackup - Запускает асинхронный процесс создания полного бэкапа базы данных
-func StartBackup(db *sql.DB, dbName string, smbSharePath string) error {
+func StartBackup(db *sql.DB, dbName string, smbSharePath string, ownBackupSuffix string) error {
+	backupDirName := OwnBackupDirName(dbName, ownBackupSuffix)
+
 	// Переводим базу в однопользовательский режим перед созданием бэкапа
 	if err := SetSingleUserMode(db, dbName); err != nil {
 		return fmt.Errorf("ошибка перевода базы '%s' в однопользовательский режим перед бэкапом: %w", dbName, err)
@@ -53,7 +68,7 @@ func StartBackup(db *sql.DB, dbName string, smbSharePath string) error {
 		}
 
 		// 2. Проверяем и создаем каталог для бэкапов
-		backupDir, err := checkAndCreateBackupDir(dbName, smbSharePath)
+		backupDir, err := checkAndCreateBackupDir(backupDirName, smbSharePath)
 		if err != nil {
 			logging.LogError(fmt.Sprintf("Ошибка проверки/создания каталога бэкапов для базы '%s': %v", dbName, err))
 			BackupProgressesMutex.Lock()
@@ -79,8 +94,9 @@ func StartBackup(db *sql.DB, dbName string, smbSharePath string) error {
 		}
 		BackupProgressesMutex.Unlock()
 
-		// 2. Выполняем команду BACKUP DATABASE
-		backupQuery := fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s' WITH INIT", dbName, backupFilePath)
+		// 2. Выполняем команду BACKUP DATABASE.
+		// COPY_ONLY: бэкап не становится базой для дифференциальных бэкапов и не влияет на чужие цепочки.
+		backupQuery := fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s' WITH INIT, COPY_ONLY, CHECKSUM", dbName, backupFilePath)
 
 		logging.LogDebug(fmt.Sprintf("Выполнение BACKUP DATABASE: %s", backupQuery))
 
@@ -166,187 +182,4 @@ func GetBackupProgress(db *sql.DB, dbName string) *BackupProgress {
 	}
 
 	return progress
-}
-
-// updateBackupMetadata - Обновляет файл метаданных для базы данных
-func updateBackupMetadata(db *sql.DB, dbName, backupFilePath, backupDir string) error {
-	logging.LogDebug(fmt.Sprintf("Начало обновления метаданных для бэкапа: %s", backupFilePath))
-	
-	// Получаем метаданные из файла бэкапа
-	newMetadata, err := getBackupHeaderInfo(db, backupFilePath)
-	if err != nil {
-		logging.LogError(fmt.Sprintf("Ошибка получения метаданных из файла бэкапа %s: %v", backupFilePath, err))
-		return fmt.Errorf("ошибка получения метаданных из файла бэкапа: %w", err)
-	}
-	
-	logging.LogDebug(fmt.Sprintf("Получены метаданные для файла: %s", newMetadata.FileName))
-
-	// Путь к файлу метаданных
-	metadataPath := filepath.Join(backupDir, "backup_metadata.json")
-	logging.LogDebug(fmt.Sprintf("Путь к файлу метаданных: %s", metadataPath))
-
-	// Читаем существующие метаданные
-	var allMetadata []BackupMetadata
-	if _, err := os.Stat(metadataPath); err == nil {
-		// Файл существует, читаем его
-		logging.LogDebug("Файл метаданных существует, читаем его")
-		data, err := os.ReadFile(metadataPath)
-		if err != nil {
-			logging.LogError(fmt.Sprintf("Ошибка чтения файла метаданных %s: %v", metadataPath, err))
-			return fmt.Errorf("ошибка чтения файла метаданных: %w", err)
-		}
-
-		if len(data) > 0 {
-			if err := json.Unmarshal(data, &allMetadata); err != nil {
-				logging.LogError(fmt.Sprintf("Ошибка разбора JSON файла метаданных %s: %v", metadataPath, err))
-				return fmt.Errorf("ошибка разбора JSON файла метаданных: %w", err)
-			}
-			logging.LogDebug(fmt.Sprintf("Прочитано %d записей из файла метаданных", len(allMetadata)))
-		}
-	} else if !os.IsNotExist(err) {
-		logging.LogError(fmt.Sprintf("Ошибка проверки файла метаданных %s: %v", metadataPath, err))
-		return fmt.Errorf("ошибка проверки файла метаданных: %w", err)
-	} else {
-		logging.LogDebug("Файл метаданных не существует, будет создан новый")
-	}
-
-	// Проверяем, есть ли уже запись с таким именем файла
-	existingIndex := -1
-	for i, metadata := range allMetadata {
-		if metadata.FileName == newMetadata.FileName {
-			existingIndex = i
-			break
-		}
-	}
-
-	if existingIndex != -1 {
-		// Обновляем существующую запись
-		logging.LogDebug(fmt.Sprintf("Обновляем существующую запись для файла: %s", newMetadata.FileName))
-		allMetadata[existingIndex] = *newMetadata
-	} else {
-		// Добавляем новую запись
-		logging.LogDebug(fmt.Sprintf("Добавляем новую запись для файла: %s", newMetadata.FileName))
-		allMetadata = append(allMetadata, *newMetadata)
-	}
-
-	// Сортируем все метаданные по времени начала бэкапа
-	sort.Slice(allMetadata, func(i, j int) bool {
-		return allMetadata[i].Start.Before(allMetadata[j].Start.Time)
-	})
-
-	// Записываем обновленные метаданные обратно в файл
-	data, err := json.MarshalIndent(allMetadata, "", "  ")
-	if err != nil {
-		logging.LogError(fmt.Sprintf("Ошибка сериализации метаданных в JSON: %v", err))
-		return fmt.Errorf("ошибка сериализации метаданных в JSON: %w", err)
-	}
-
-	if err := os.WriteFile(metadataPath, data, 0644); err != nil {
-		logging.LogError(fmt.Sprintf("Ошибка записи файла метаданных %s: %v", metadataPath, err))
-		return fmt.Errorf("ошибка записи файла метаданных: %w", err)
-	}
-
-	logging.LogInfo(fmt.Sprintf("Файл метаданных успешно обновлен для базы '%s', файл: %s, всего записей: %d", dbName, backupFilePath, len(allMetadata)))
-	return nil
-}
-
-// UpdateAllBackupMetadata - Обновляет файл метаданных для всех файлов бэкапов в каталоге
-func UpdateAllBackupMetadata(db *sql.DB, dbName, backupDir string) error {
-	// Получаем список всех файлов бэкапов в каталоге
-	backupFiles, err := getAllBackupFiles(backupDir)
-	if err != nil {
-		return fmt.Errorf("ошибка получения списка файлов бэкапов: %w", err)
-	}
-
-	// Путь к файлу метаданных
-	metadataPath := filepath.Join(backupDir, "backup_metadata.json")
-
-	// Читаем существующие метаданные
-	var allMetadata []BackupMetadata
-	if _, err := os.Stat(metadataPath); err == nil {
-		// Файл существует, читаем его
-		data, err := os.ReadFile(metadataPath)
-		if err != nil {
-			return fmt.Errorf("ошибка чтения файла метаданных: %w", err)
-	}
-
-		if len(data) > 0 {
-			if err := json.Unmarshal(data, &allMetadata); err != nil {
-				return fmt.Errorf("ошибка разбора JSON файла метаданных: %w", err)
-			}
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("ошибка проверки файла метаданных: %w", err)
-	}
-
-	// Создаем мапу для быстрого поиска существующих метаданных по имени файла
-	metadataMap := make(map[string]*BackupMetadata)
-	for i := range allMetadata {
-		metadataMap[allMetadata[i].FileName] = &allMetadata[i]
-	}
-
-	// Обновляем или добавляем метаданные для каждого файла бэкапа
-	for _, backupFile := range backupFiles {
-		backupFilePath := filepath.Join(backupDir, backupFile)
-
-		// Проверяем, есть ли уже метаданные для этого файла
-		if existingMetadata, exists := metadataMap[backupFile]; exists {
-			// Проверяем, изменилось ли время модификации файла
-			fileInfo, err := os.Stat(backupFilePath)
-			if err != nil {
-				logging.LogError(fmt.Sprintf("Ошибка получения информации о файле %s: %v", backupFilePath, err))
-				continue
-			}
-
-			// Если файл был изменен позже, чем время окончания бэкапа в метаданных, обновляем метаданные
-			if fileInfo.ModTime().After(existingMetadata.End.Time) {
-				newMetadata, err := getBackupHeaderInfo(db, backupFilePath)
-				if err != nil {
-					logging.LogError(fmt.Sprintf("Ошибка получения метаданных из файла %s: %v", backupFilePath, err))
-					continue
-				}
-				// Обновляем существующую запись
-				*existingMetadata = *newMetadata
-			}
-		} else {
-			// Добавляем новую запись
-			newMetadata, err := getBackupHeaderInfo(db, backupFilePath)
-			if err != nil {
-				logging.LogError(fmt.Sprintf("Ошибка получения метаданных из файла %s: %v", backupFilePath, err))
-				continue
-			}
-			allMetadata = append(allMetadata, *newMetadata)
-		}
-	}
-
-	// Удаляем записи для файлов, которые больше не существуют
-	var updatedMetadata []BackupMetadata
-	for _, metadata := range allMetadata {
-		backupFilePath := filepath.Join(backupDir, metadata.FileName)
-		if _, err := os.Stat(backupFilePath); err == nil {
-			// Файл существует, оставляем запись
-			updatedMetadata = append(updatedMetadata, metadata)
-		} else if os.IsNotExist(err) {
-			// Файл не существует, пропускаем запись
-			logging.LogDebug(fmt.Sprintf("Удалена устаревшая запись метаданных для файла: %s", metadata.FileName))
-		}
-	}
-
-	// Сортируем все метаданные по времени начала бэкапа
-	sort.Slice(updatedMetadata, func(i, j int) bool {
-		return updatedMetadata[i].Start.Before(updatedMetadata[j].Start.Time)
-	})
-
-	// Записываем обновленные метаданные обратно в файл
-	data, err := json.MarshalIndent(updatedMetadata, "", " ")
-	if err != nil {
-		return fmt.Errorf("ошибка сериализации метаданных в JSON: %w", err)
-	}
-
-	if err := os.WriteFile(metadataPath, data, 0644); err != nil {
-		return fmt.Errorf("ошибка записи файла метаданных: %w", err)
-	}
-
-	logging.LogInfo(fmt.Sprintf("Файл метаданных обновлен для базы '%s', всего записей: %d", dbName, len(updatedMetadata)))
-	return nil
 }

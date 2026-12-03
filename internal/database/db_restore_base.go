@@ -3,11 +3,9 @@ package database
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -17,182 +15,99 @@ import (
 )
 
 // GetRestoreSequence - Определяет последовательность бэкапов для восстановления на указанный момент времени
-func GetRestoreSequence(db *sql.DB, baseName string, restoreTime *time.Time, smbSharePath string) ([]BackupMetadata, error) {
+// (restoreTime == nil - на самый поздний доступный момент).
+func GetRestoreSequence(baseName string, restoreTime *time.Time, smbSharePath string) (*RestorePlan, error) {
 	// 1. Проверяем и монтируем SMB-шару при необходимости
 	if err := utils.EnsureSMBMounted(smbSharePath); err != nil {
 		return nil, fmt.Errorf("не удалось смонтировать SMB-шару %s: %w", smbSharePath, err)
 	}
-	
-	// Формируем путь к директории бэкапов
-	backupDir := filepath.Join(smbSharePath, baseName)
-	
-	// Проверяем существование файла метаданных
-	metadataPath := filepath.Join(backupDir, "backup_metadata.json")
-	
-	// Проверяем существование файла метаданных
-	if _, err := os.Stat(metadataPath); os.IsNotExist(err) {
-		return nil, fmt.Errorf("файл метаданных %s не найден", metadataPath)
-	}
-	
-	// Читаем файл метаданных
-	data, err := os.ReadFile(metadataPath)
-	if err != nil {
-		return nil, fmt.Errorf("ошибка чтения файла метаданных %s: %w", metadataPath, err)
-	}
-	
-	// Парсим JSON
-	var allHeaders []BackupMetadata
-	if err := json.Unmarshal(data, &allHeaders); err != nil {
-		return nil, fmt.Errorf("ошибка парсинга файла метаданных %s: %w", metadataPath, err)
-	}
 
-	// Строим цепочку восстановления
-	// Имя базы данных в BackupMetadata не содержится, но мы фильтруем по baseName вызывающем коде
-	backups := make([]BackupMetadata, len(allHeaders))
-	copy(backups, allHeaders)
-	
-	if len(backups) == 0 {
+	backupDir := filepath.Join(smbSharePath, baseName)
+	entries, err := LoadBackupMetadata(backupDir)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
 		return nil, fmt.Errorf("не найдено бэкапов для базы данных: %s", baseName)
 	}
 
-	// Отфильтруем бэкапы, которые завершились до targetTime
-	var validBackups []BackupMetadata
-	for _, b := range backups {
-		if restoreTime == nil || b.End.Before(*restoreTime) || b.End.Equal(*restoreTime) {
-			validBackups = append(validBackups, b)
+	// 2. Подбираем цепочку: полный -> дифференциальный -> непрерывные по LSN журналы
+	plan, err := BuildRestorePlan(entries, restoreTime)
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. Проверяем, что все файлы цепочки на месте
+	var missing []string
+	for _, b := range plan.Chain {
+		if _, err := os.Stat(filepath.Join(backupDir, b.FileName)); err != nil {
+			missing = append(missing, b.FileName)
 		}
 	}
-	if len(validBackups) == 0 {
-		return nil, fmt.Errorf("нет бэкапов до указанного времени")
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("в каталоге %s нет файлов цепочки восстановления: %s", backupDir, strings.Join(missing, ", "))
 	}
 
-	// В начале ищем последний полный бэкап (Database, IsCopyOnly == false) перед targetTime с максимальным End
-	var fullBackups []BackupMetadata
-	for _, b := range validBackups {
-		if b.Type == "Database" && !b.IsCopyOnly {
-			fullBackups = append(fullBackups, b)
-		}
-	}
-	if len(fullBackups) == 0 {
-		return nil, fmt.Errorf("нет полного бэкапа для базы")
-	}
-	sort.Slice(fullBackups, func(i, j int) bool {
-		return fullBackups[i].End.AfterCT(fullBackups[j].End)
-	})
-	fullBackup := fullBackups[0]
-	restoreChain := []BackupMetadata{fullBackup}
-
-	// Далее добавляем дифференциальный бэкап, если есть, сделанный после полного и до targetTime
-	var diffBackups []BackupMetadata
-	for _, b := range validBackups {
-		if b.Type == "Database Differential" && !b.IsCopyOnly && compareLSN(b.DatabaseBackupLSN, fullBackup.FirstLSN) == 0 {
-			if b.End.AfterCT(fullBackup.End) && (restoreTime == nil || b.End.Before(*restoreTime) || b.End.Equal(*restoreTime)) {
-				diffBackups = append(diffBackups, b)
-			}
-		}
-	}
-	if len(diffBackups) > 0 {
-		sort.Slice(diffBackups, func(i, j int) bool {
-			return diffBackups[i].End.AfterCT(diffBackups[j].End)
-		})
-		diffBackup := diffBackups[0]
-		restoreChain = append(restoreChain, diffBackup)
-	}
-
-	// Построение цепочки журнальных бэкапов
-	lastBackup := restoreChain[len(restoreChain)-1]
-	var logBackups []BackupMetadata
-	for _, b := range validBackups {
-		if b.Type == "Transaction Log" && !b.IsCopyOnly {
-			// Проверяем, что транзакционный лог основан на том же полном бэкапе, что и цепочка
-			if compareLSN(b.DatabaseBackupLSN, fullBackup.FirstLSN) == 0 {
-				// Также проверяем, что транзакционный лог был создан после последнего бэкапа в цепочке
-				if b.Start.AfterCT(lastBackup.End) || b.Start.EqualCT(lastBackup.End) {
-					logBackups = append(logBackups, b)
-				}
-			}
-		}
-	}
-
-	// Сортируем журнальные бэкапы по FirstLSN
-	sort.Slice(logBackups, func(i, j int) bool {
-		return compareLSN(logBackups[i].FirstLSN, logBackups[j].FirstLSN) < 0
-	})
-
-	// Находим первый журнальный бэкап, который может быть использован для продолжения цепочки
-	// FirstLSN журнала может быть <= LastLSN предыдущего бэкапа, но при этом лог должен быть создан после предыдущего бэкапа
-	var firstLog *BackupMetadata
-	for i, log := range logBackups {
-		// Проверяем, что FirstLSN лога <= LastLSN предыдущего бэкапа
-		if compareLSN(log.FirstLSN, lastBackup.LastLSN) <= 0 {
-			firstLog = &logBackups[i]
-			restoreChain = append(restoreChain, log)
-			break
-		}
-	}
-
-	// Если первый транзакционный лог не найден, но они есть, проверяем возможность восстановления
-	if firstLog == nil && len(logBackups) > 0 {
-		// Если все транзакционные логи начинаются после LastLSN предыдущего бэкапа, восстановление невозможно
-		// Но если восстанавливаем на момент времени окончания предыдущего бэкапа, то можно обойтись без транзакционных логов
-		if restoreTime != nil && lastBackup.End.Before(*restoreTime) {
-			return nil, fmt.Errorf("не найден подходящий транзакционный лог для продолжения цепочки восстановления")
-	}
-	}
-
-	// Добавляем остальные журнальные бэкапы, если они есть, с учетом непрерывности цепочки
-	// После добавления первого журнального бэкапа, остальные должны следовать последовательно
-	if firstLog != nil {
-		currentLSN := firstLog.LastLSN
-	for _, log := range logBackups {
-			// Пропускаем уже добавленный бэкап
-			if log.FileName == firstLog.FileName {
-				continue
-			}
-			// Для остальных транзакционных логов: FirstLSN == LastLSN предыдущего
-			if compareLSN(log.FirstLSN, currentLSN) == 0 {
-				restoreChain = append(restoreChain, log)
-				currentLSN = log.LastLSN
-			}
-		}
-	}
-
-	// Проверяем непрерывность цепочки по LSN
-	// Только для транзакционных логов: первый может начинаться до LastLSN предыдущего бэкапа, но остальные должны точно стыковаться
-	for i := 1; i < len(restoreChain); i++ {
-		prev := restoreChain[i-1]
-		curr := restoreChain[i]
-		if curr.Type == "Transaction Log" && prev.Type == "Transaction Log" {
-			// Только между транзакционными логами: FirstLSN == LastLSN предыдущего
-			if compareLSN(curr.FirstLSN, prev.LastLSN) != 0 {
-				return nil, fmt.Errorf("порвана цепочка: журнал %s (FirstLSN=%s) не стыкуется с предыдущим %s (LastLSN=%s)", 
-					curr.FileName, curr.FirstLSN, prev.FileName, prev.LastLSN)
-			}
-		}
-	}
-
-	// Логируем имена файлов в цепочке
 	var chainFileNames []string
-	for _, backup := range restoreChain {
+	for _, backup := range plan.Chain {
 		chainFileNames = append(chainFileNames, backup.FileName)
 	}
-	logging.LogDebug(fmt.Sprintf("Цепочка восстановления для базы %s: %v", baseName, chainFileNames))
+	logging.LogDebug(fmt.Sprintf("Цепочка восстановления для базы %s на %s: %v", baseName,
+		plan.RestorePoint.Format("2006-01-02 15:04:05"), chainFileNames))
 
-	return restoreChain, nil
+	return plan, nil
+}
+
+// buildMoveClause формирует MOVE для всех файлов базы: каждый файл получает своё имя
+func buildMoveClause(logicalFiles []BackupLogicalFile, newDBName, restorePath string) string {
+	var moveParts []string
+	dataN, logN := 0, 0
+	for _, logicalFile := range logicalFiles {
+		var physicalFileName string
+		switch logicalFile.Type {
+		case "DATA":
+			if dataN == 0 {
+				physicalFileName = fmt.Sprintf("%s.mdf", newDBName)
+			} else {
+				physicalFileName = fmt.Sprintf("%s_%d.ndf", newDBName, dataN)
+			}
+			dataN++
+		case "LOG":
+			if logN == 0 {
+				physicalFileName = fmt.Sprintf("%s_log.ldf", newDBName)
+			} else {
+				physicalFileName = fmt.Sprintf("%s_log_%d.ldf", newDBName, logN)
+			}
+			logN++
+		default:
+			continue
+		}
+		physicalPath := filepath.Join(restorePath, physicalFileName)
+		moveParts = append(moveParts, fmt.Sprintf("MOVE N'%s' TO N'%s'",
+			strings.ReplaceAll(logicalFile.LogicalName, "'", "''"), physicalPath))
+	}
+	return strings.Join(moveParts, ", ")
 }
 
 // StartRestore - Запускает асинхронный процесс восстановления базы данных
-func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *time.Time, smbSharePath, restorePath string) error {
+func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *time.Time, smbSharePath, restorePath string) (*RestorePlan, error) {
+	// Подбираем цепочку до любых действий с базой: если восстановление невозможно,
+	// пользователь сразу получит ошибку с ближайшим доступным моментом.
+	plan, err := GetRestoreSequence(backupBaseName, restoreTime, smbSharePath)
+	if err != nil {
+		return nil, err
+	}
+
 	// Проверяем, существует ли база данных на сервере
 	dbExists, err := checkDatabaseExists(db, newDBName)
 	if err != nil {
-		return fmt.Errorf("ошибка проверки существования базы данных '%s': %w", newDBName, err)
+		return nil, fmt.Errorf("ошибка проверки существования базы данных '%s': %w", newDBName, err)
 	}
 	
 	// Если база существует, переводим её в однопользовательский режим перед восстановлением
 	if dbExists {
 		if err := SetSingleUserMode(db, newDBName); err != nil {
-			return fmt.Errorf("ошибка перевода базы '%s' в однопользовательский режим перед восстановлением: %w", newDBName, err)
+			return nil, fmt.Errorf("ошибка перевода базы '%s' в однопользовательский режим перед восстановлением: %w", newDBName, err)
 		}
 	}
 	
@@ -229,19 +144,10 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 		}
 		RestoreProgressesMutex.Unlock()
 
-		// 1. Получение последовательности бэкапов
-		filesToRestore, err := GetRestoreSequence(db, backupBaseName, restoreTime, smbSharePath)
-		if err != nil {
-			logging.LogError(fmt.Sprintf("Ошибка получения последовательности бэкапов для %s: %v", backupBaseName, err))
-			RestoreProgressesMutex.Lock()
-			if progress != nil {
-				progress.Status = "failed"
-				progress.Error = err.Error()
-				progress.EndTime = time.Now()
-			}
-			RestoreProgressesMutex.Unlock()
-			return
-		}
+		// 1. Последовательность бэкапов подобрана заранее
+		filesToRestore := plan.Chain
+		logging.LogWebInfo(fmt.Sprintf("База '%s' будет восстановлена на %s, файлов в цепочке: %d",
+			newDBName, plan.RestorePoint.Format("02.01.2006 15:04:05"), len(filesToRestore)))
 
 		// Обновляем общее количество файлов
 		RestoreProgressesMutex.Lock()
@@ -271,35 +177,8 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 		logging.LogDebug(fmt.Sprintf("Успешно получены логические имена файлов из бэкапа: %+v", logicalFiles))
 
 		// 3. Формируем MOVE-часть команды RESTORE
-		var moveClause string
-		var moveParts []string
-		
-		for _, logicalFile := range logicalFiles {
-			var ext string
-			var physicalFileName string 
+		moveClause := buildMoveClause(logicalFiles, newDBName, restorePath)
 
-			switch logicalFile.Type {
-			case "DATA":
-				ext = ".mdf"
-				// Формируем имя файла как NewDBName.mdf
-				physicalFileName = fmt.Sprintf("%s%s", newDBName, ext)
-			case "LOG":
-				ext = ".ldf"
-				// Формируем имя файла как NewDBName_log.ldf
-				physicalFileName = fmt.Sprintf("%s_log%s", newDBName, ext)
-			default:
-				// Если тип файла неизвестен, просто пропускаем
-				continue
-			}
-
-			// Формируем полный путь к физическому файлу
-			physicalPath := filepath.Join(restorePath, physicalFileName) 
-
-			moveParts = append(moveParts, fmt.Sprintf("MOVE N'%s' TO N'%s'", logicalFile.LogicalName, physicalPath))
-		}
-
-		moveClause = strings.Join(moveParts, ", ")
-		
 		// 4. Выполнение восстановления
 		for i, file := range filesToRestore {
 			// Проверяем контекст на отмену перед каждым шагом восстановления
@@ -341,12 +220,13 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 			filePositionClause := ", FILE = 1"
 			
 			if isLastFile {
-				// Для последного файла всегда используем RECOVERY.
-				// STOPAT не используется, так как точное время восстановления может не совпадать с границей транзакции.
 				recoveryOption = "RECOVERY"
-				logging.LogDebug("Последний файл в цепочке, используется RECOVERY.")
+				// Восстановление на момент времени внутри последнего журнала
+				if plan.StopAt != nil && file.Type == BackupTypeLog {
+					recoveryOption = fmt.Sprintf("RECOVERY, STOPAT = N'%s'", plan.StopAt.Format("2006-01-02T15:04:05"))
+				}
+				logging.LogDebug(fmt.Sprintf("Последний файл в цепочке, используется %s.", recoveryOption))
 			} else {
-				// Не последний бэкап: всегда используем NORECOVERY без STOPAT
 				recoveryOption = "NORECOVERY"
 				logging.LogDebug(fmt.Sprintf("Промежуточный файл в цепочке, используется NORECOVERY. Тип: %s", file.Type))
 			}
@@ -361,13 +241,13 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 			} else {
 				// Последующие файлы (DIFF/TRN). MOVE не нужен.
 				switch file.Type {
-				case "Transaction Log":
+				case BackupTypeLog:
 					// LOG бэкап. 
 					restoreQuery = fmt.Sprintf("RESTORE LOG [%s] FROM DISK = N'%s' WITH %s%s, STATS = 10", newDBName, backupFilePath, recoveryOption, filePositionClause)
-				case "Database Differential":
+				case BackupTypeDiff:
 					// Дифференциальный бэкап. Используем RESTORE DATABASE
 					restoreQuery = fmt.Sprintf("RESTORE DATABASE [%s] FROM DISK = N'%s' WITH %s%s, STATS = 10", newDBName, backupFilePath, recoveryOption, filePositionClause)
-				case "Database": // FULL, если он не первый
+				default: // FULL, если он не первый
 					// Используем RESTORE DATABASE
 					restoreQuery = fmt.Sprintf("RESTORE DATABASE [%s] FROM DISK = N'%s' WITH %s%s, STATS = 10", newDBName, backupFilePath, recoveryOption, filePositionClause)
 				}
@@ -436,7 +316,7 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 
 	}(ctx, cancel) // Передаем контекст и функцию отмены в горутину
 
-	return nil
+	return plan, nil
 }
 
 // GetRestoreProgress - Возвращает текущий прогресс восстановления для указанной БД

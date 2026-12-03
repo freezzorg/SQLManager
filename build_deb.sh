@@ -29,8 +29,8 @@ increment_patch_version() {
     echo "$new_version" > .build_version  # Сохраняем версию в файл для использования ниже
     
     # Обновляем версию в файле примера конфига
-    if [ -f "config.yaml" ]; then
-        sed -i "s/version: $current_version/version: $new_version/" "config.yaml" 2>/dev/null || true
+    if [ -f "config.example.yaml" ]; then
+        sed -i "s/^version:.*/version: $new_version/" "config.example.yaml"
     fi
 }
 
@@ -61,8 +61,13 @@ mkdir -p debian/etc/logrotate.d
 
 # Копируем файлы приложения
 cp -r static debian/opt/SQLManager/
-# Копируем конфигурационный файл
-cp config.yaml debian/opt/SQLManager/config.yaml 2>/dev/null || true
+# Копируем пример конфигурации (без паролей) как config.yaml пакета.
+# Это conffile: при обновлении пакета dpkg не перезапишет config.yaml, настроенный на сервере.
+if [ ! -f config.example.yaml ]; then
+    echo "Не найден config.example.yaml"
+    exit 1
+fi
+cp config.example.yaml debian/opt/SQLManager/config.yaml
 
 # Копируем файл ротации лога
 cp sources/sqlmanager debian/etc/logrotate.d/

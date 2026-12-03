@@ -3,6 +3,7 @@ package handlers
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -202,7 +203,7 @@ func (h *AppHandlers) HandleStartRestore(w http.ResponseWriter, r *http.Request)
 
 	var restoreTime *time.Time
 	if req.RestoreDateTime != "" {
-		t, err := time.Parse("2006-01-02 15:04:05", req.RestoreDateTime)
+		t, err := parseRestoreDateTime(req.RestoreDateTime)
 		if err != nil {
 			logging.LogWebError(fmt.Sprintf("Ошибка парсинга времени восстановления %s: %v", req.RestoreDateTime, err))
 			http.Error(w, fmt.Sprintf("Неверный формат даты/времени. Ожидается: YYYY-MM-DD HH:MM:SS. Ошибка: %v", err), http.StatusBadRequest)
@@ -211,14 +212,23 @@ func (h *AppHandlers) HandleStartRestore(w http.ResponseWriter, r *http.Request)
 		restoreTime = &t
 	}
 
-	if err := database.StartRestore(h.DB, req.BackupBaseName, req.NewDBName, restoreTime, h.AppConfig.SMBShare.LocalMountPoint, h.AppConfig.MSSQL.RestorePath); err != nil {
+	plan, err := database.StartRestore(h.DB, req.BackupBaseName, req.NewDBName, restoreTime, h.AppConfig.SMBShare.LocalMountPoint, h.AppConfig.MSSQL.RestorePath)
+	if err != nil {
 		logging.LogWebError(fmt.Sprintf("Не удалось начать восстановление базы данных %s: %v", req.NewDBName, err))
-		http.Error(w, fmt.Sprintf("Ошибка запуска восстановления: %v", err), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		var chainErr *database.ChainBreakError
+		if errors.As(err, &chainErr) {
+			status = http.StatusUnprocessableEntity
+		}
+		http.Error(w, fmt.Sprintf("Ошибка запуска восстановления: %v", err), status)
 		return
 	}
 
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"message": fmt.Sprintf("Восстановление базы данных '%s' из бэкапа '%s' запущено.", req.NewDBName, req.BackupBaseName)})
+	json.NewEncoder(w).Encode(map[string]string{
+		"message":      fmt.Sprintf("Восстановление базы данных '%s' из бэкапа '%s' запущено.", req.NewDBName, req.BackupBaseName),
+		"restorePoint": plan.RestorePoint.Format("2006-01-02T15:04:05"),
+	})
 }
 
 // API для запуска создания бэкапа базы данных
@@ -245,7 +255,7 @@ func (h *AppHandlers) HandleStartBackup(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if err := database.StartBackup(h.DB, req.DBName, h.AppConfig.SMBShare.LocalMountPoint); err != nil {
+	if err := database.StartBackup(h.DB, req.DBName, h.AppConfig.SMBShare.LocalMountPoint, h.AppConfig.App.OwnBackupSuffix); err != nil {
 		logging.LogWebError(fmt.Sprintf("Не удалось начать создание бэкапа базы данных %s: %v", req.DBName, err))
 		http.Error(w, fmt.Sprintf("Ошибка запуска создания бэкапа: %v", err), http.StatusInternalServerError)
 		return
@@ -385,28 +395,35 @@ func (h *AppHandlers) HandleGetBackupMetadata(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Формируем путь к директории бэкапа
+	// Читаем метаданные и помечаем моменты, на которые восстановить базу нельзя (разрыв цепочки)
 	backupDir := filepath.Join(mountPoint, backupBaseName)
-	
-	// Проверяем существование файла метаданных
-	metadataPath := filepath.Join(backupDir, "backup_metadata.json")
-	
-	// Проверяем существование файла метаданных
-	if _, err := os.Stat(metadataPath); os.IsNotExist(err) {
-		http.Error(w, fmt.Sprintf("Файл метаданных %s не найден", metadataPath), http.StatusNotFound)
+	if _, err := os.Stat(filepath.Join(backupDir, "backup_metadata.json")); os.IsNotExist(err) {
+		http.Error(w, fmt.Sprintf("Файл метаданных в каталоге %s не найден", backupDir), http.StatusNotFound)
 		return
 	}
-	
-	// Читаем файл метаданных
-	data, err := os.ReadFile(metadataPath)
+	entries, err := database.LoadBackupMetadata(backupDir)
 	if err != nil {
-	logging.LogWebError(fmt.Sprintf("Ошибка чтения файла метаданных %s: %v", metadataPath, err))
+		logging.LogWebError(fmt.Sprintf("Ошибка чтения метаданных бэкапа %s: %v", backupBaseName, err))
 		http.Error(w, fmt.Sprintf("Ошибка чтения файла метаданных: %v", err), http.StatusInternalServerError)
 		return
 	}
-	
+
 	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	json.NewEncoder(w).Encode(database.AnnotateRestorable(entries))
+}
+
+// parseRestoreDateTime - разбор времени восстановления из запроса
+func parseRestoreDateTime(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	var lastErr error
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02 15:04", "2006-01-02T15:04"} {
+		t, err := time.Parse(layout, s)
+		if err == nil {
+			return t, nil
+		}
+		lastErr = err
+	}
+	return time.Time{}, lastErr
 }
 
 // isValidDBName - Простая валидация имени базы данных
