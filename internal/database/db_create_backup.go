@@ -108,7 +108,7 @@ func StartBackup(db *sql.DB, dbName string, smbSharePath string, ownBackupSuffix
 			BackupProgressesMutex.Lock()
 			if progress := BackupProgresses[dbName]; progress != nil {
 				progress.Status = "failed"
-				progress.Error = err.Error()
+				progress.Error = describeSQLError(err)
 				progress.EndTime = time.Now()
 			}
 			BackupProgressesMutex.Unlock()

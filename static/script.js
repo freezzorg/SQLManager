@@ -1311,7 +1311,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             statusMessage = 'не найдено (возможно, уже завершено)';
                             break;
                     }
-                    addLogEntry(`Восстановление базы '${dbName}' ${statusMessage}`);
+                    addLogEntry(`Восстановление базы '${dbName}' ${statusMessage}${progress.error ? ': ' + progress.error : ''}`);
                     if (activeRestorePollers[dbName]) {
                         clearInterval(activeRestorePollers[dbName]);
                         delete activeRestorePollers[dbName];
@@ -1414,7 +1414,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             statusMessage = 'не найдено (возможно, уже завершено)';
                             break;
                     }
-                    addLogEntry(`Создание бэкапа базы '${dbName}' ${statusMessage}`);
+                    addLogEntry(`Создание бэкапа базы '${dbName}' ${statusMessage}${progress.error ? ': ' + progress.error : ''}`);
                     if (activeBackupPollers[dbName]) {
                         clearInterval(activeBackupPollers[dbName]);
                         delete activeBackupPollers[dbName];

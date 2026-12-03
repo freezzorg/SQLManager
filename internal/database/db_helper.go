@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"io"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -133,6 +135,22 @@ type BackupProgress struct {
 	Error          string    `json:"error,omitempty"`
 	BackupFilePath string    `json:"backupFilePath,omitempty"` // Путь к создаваемому файлу бэкапа
 	SessionID      int       `json:"sessionID,omitempty"`      // Session ID процесса BACKUP
+}
+
+// describeSQLError - понятное пользователю описание ошибки выполнения команды на SQL Server
+func describeSQLError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "broken pipe") || strings.Contains(low, "connection refused") || low == "eof" {
+		return fmt.Sprintf("соединение с SQL Server разорвано во время выполнения команды (%s). "+
+			"Вероятно, служба SQL Server на тестовом сервере аварийно завершилась или перезапускалась: "+
+			"проверьте journalctl -u mssql-server, /var/opt/mssql/log/errorlog и dmesg (OOM killer)", msg)
+	}
+	return msg
 }
 
 // elapsedSeconds - длительность операции на текущий момент (или до завершения)

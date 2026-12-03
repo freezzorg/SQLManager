@@ -260,12 +260,13 @@ func StartRestore(db *sql.DB, backupBaseName, newDBName string, restoreTime *tim
 			logging.LogDebug(fmt.Sprintf("Выполнение RESTORE (%d/%d): %s", i+1, len(filesToRestore), restoreQuery))
 			
 			if _, err := db.Exec(restoreQuery); err != nil {
-				logging.LogDebug(fmt.Sprintf("Прерывание RESTORE для %s (файл: %s): %v", newDBName, backupFilePath, err))
+				logging.LogError(fmt.Sprintf("Ошибка RESTORE для %s (файл: %s): %s", newDBName, backupFilePath, describeSQLError(err)))
+				logging.LogWebError(fmt.Sprintf("Ошибка восстановления базы '%s' на файле %s: %s", newDBName, filepath.Base(file.FileName), describeSQLError(err)))
 				// Обновляем статус на "failed", удаление БД будет выполнено в cancelRestoreProcess
 				RestoreProgressesMutex.Lock()
 				if progress != nil {
 					progress.Status = "failed"
-					progress.Error = err.Error()
+					progress.Error = describeSQLError(err)
 					progress.EndTime = time.Now()
 				}
 				RestoreProgressesMutex.Unlock()
