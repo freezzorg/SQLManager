@@ -5,6 +5,7 @@
 #   pwsh .\Restore-Production.ps1 -Database enterprise -StopAt '2026-12-03 14:30:00' -WhatIf   # только показать план
 #   pwsh .\Restore-Production.ps1 -Database enterprise -StopAt '2026-12-03 14:30:00'           # восстановить на момент
 #   pwsh .\Restore-Production.ps1 -Database enterprise -Latest                                 # пересоздать базу на текущий момент
+#   pwsh .\Restore-Production.ps1 -Database enterprise -LocalPath D:\Backup                    # из локального полного бэкапа
 #
 # Что делает скрипт:
 #   1. Подбирает цепочку (полный -> дифференциальный -> журналы) по backup_metadata.json
@@ -22,6 +23,10 @@
 #   -Database   имя базы (как -Db для Backup.ps1)
 #   -StopAt     момент восстановления, формат 'yyyy-MM-dd HH:mm:ss' (местное время сервера)
 #   -Latest     восстановить на текущий момент (после бэкапа хвоста журнала)
+#   -LocalPath  экстренное восстановление из полного бэкапа на локальном диске сервера
+#               (сделанного Backup.ps1 -type Full -LocalPath). Файл .bak или каталог: из каталога берётся
+#               самый свежий полный бэкап этой базы. Журналы не применяются: база восстанавливается на момент
+#               окончания этого бэкапа. Бэкап хвоста журнала и полный бэкап после восстановления - на шару.
 #   -NoTailLog  не делать бэкап хвоста журнала (если база повреждена и бэкап хвоста невозможен).
 #               Изменения после последнего бэкапа журнала будут потеряны.
 #   -WhatIf     показать план и выйти, ничего не меняя
@@ -33,6 +38,7 @@ Param (
     [Parameter(Mandatory)][string]$Database,
     [Parameter(Mandatory, ParameterSetName = 'PointInTime')][datetime]$StopAt,
     [Parameter(Mandatory, ParameterSetName = 'Latest')][switch]$Latest,
+    [Parameter(Mandatory, ParameterSetName = 'LocalFull')][string]$LocalPath,
     [switch]$NoTailLog
 )
 
@@ -150,6 +156,26 @@ function Get-DbState {
     return $r[0]
 }
 
+# Полный бэкап этой базы на локальном диске: заданный файл или самый свежий в каталоге
+function Find-LocalFullBackup([string]$Path) {
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $files = @(Get-ChildItem -LiteralPath $Path -File -Filter '*.bak')
+    } elseif (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $files = @(Get-Item -LiteralPath $Path)
+    } else {
+        throw "Нет файла или каталога $Path"
+    }
+    $found = foreach ($f in $files) {
+        try { $e = Get-BackupFileEntry $f.FullName } catch { Write-Warning "Не удалось прочитать заголовок $($f.FullName): $($_.Exception.Message)"; continue }
+        if ($e.DatabaseName -ne $Db -or $e.Type -ne 'Database') { continue }
+        $e | Add-Member -NotePropertyName SourcePath -NotePropertyValue $f.FullName -Force
+        $e
+    }
+    $best = @($found | Sort-Object -Property End -Descending | Select-Object -First 1)
+    if ($best.Count -eq 0) { throw "В $Path нет полного бэкапа базы $Db" }
+    return $best[0]
+}
+
 function Assert-ChainOk($Plan, [string]$TargetText) {
     if ($Plan.Ok) { return }
     $msg = "Восстановление базы $Db на $TargetText невозможно: цепочка бэкапов прервана."
@@ -160,26 +186,33 @@ function Assert-ChainOk($Plan, [string]$TargetText) {
 ######################################################################
 # 1. План
 
-$metadata = @(Read-Metadata $BackupDir)
-if ($metadata.Count -eq 0) { throw "В каталоге $BackupDir нет метаданных бэкапов (backup_metadata.json)" }
-$newestEnd = (@($metadata | Sort-Object -Property End -Descending))[0].End
-
-if ($Latest) {
-    if ($NoTailLog) { $targetText = "последний бэкап ($(Format-Point $newestEnd))" } else { $targetText = 'текущий момент' }
-    $prelimTarget = [datetime]::Parse($newestEnd, [cultureinfo]::InvariantCulture)
+if ($LocalPath) {
+    # Только полный бэкап с локального диска, без журналов
+    $localFull  = Find-LocalFullBackup $LocalPath
+    $plan       = @{ Ok = $true; Chain = @($localFull); StopAt = $null; RestorePoint = $localFull.End }
+    $targetText = "момент окончания полного бэкапа $($localFull.FileName) ($(Format-Point $localFull.End))"
 } else {
-    if ($StopAt -gt (Get-Date)) { throw "Момент восстановления $StopAt ещё не наступил" }
-    $targetText   = $StopAt.ToString('dd.MM.yyyy HH:mm:ss')
-    $prelimTarget = $StopAt
-    if ($StopAt.ToString($Fmt) -gt $newestEnd) {
-        if ($NoTailLog) { throw "Момент $targetText позже последнего бэкапа ($(Format-Point $newestEnd)); без бэкапа хвоста журнала на него не восстановить" }
-        $prelimTarget = [datetime]::Parse($newestEnd, [cultureinfo]::InvariantCulture)   # остаток покроет бэкап хвоста
-    }
-}
+    $metadata = @(Read-Metadata $BackupDir)
+    if ($metadata.Count -eq 0) { throw "В каталоге $BackupDir нет метаданных бэкапов (backup_metadata.json)" }
+    $newestEnd = (@($metadata | Sort-Object -Property End -Descending))[0].End
 
-# Предварительная проверка: доходит ли цепочка хотя бы до последнего существующего бэкапа / до нужного момента
-$plan = Get-RestoreChain -Metadata $metadata -Target $prelimTarget
-Assert-ChainOk $plan $targetText
+    if ($Latest) {
+        if ($NoTailLog) { $targetText = "последний бэкап ($(Format-Point $newestEnd))" } else { $targetText = 'текущий момент' }
+        $prelimTarget = [datetime]::Parse($newestEnd, [cultureinfo]::InvariantCulture)
+    } else {
+        if ($StopAt -gt (Get-Date)) { throw "Момент восстановления $StopAt ещё не наступил" }
+        $targetText   = $StopAt.ToString('dd.MM.yyyy HH:mm:ss')
+        $prelimTarget = $StopAt
+        if ($StopAt.ToString($Fmt) -gt $newestEnd) {
+            if ($NoTailLog) { throw "Момент $targetText позже последнего бэкапа ($(Format-Point $newestEnd)); без бэкапа хвоста журнала на него не восстановить" }
+            $prelimTarget = [datetime]::Parse($newestEnd, [cultureinfo]::InvariantCulture)   # остаток покроет бэкап хвоста
+        }
+    }
+
+    # Предварительная проверка: доходит ли цепочка хотя бы до последнего существующего бэкапа / до нужного момента
+    $plan = Get-RestoreChain -Metadata $metadata -Target $prelimTarget
+    Assert-ChainOk $plan $targetText
+}
 
 $state = Get-DbState
 Write-Host ''
@@ -188,7 +221,7 @@ Write-Host "База:                $Db ($(if ($state) { "$($state.state_desc),
 Write-Host "Восстановить на:     $targetText"
 Write-Host "Бэкап хвоста журнала: $(if ($NoTailLog) { 'НЕТ - изменения после последнего бэкапа журнала будут потеряны' } else { 'да' })"
 Write-Host "Цепочка (предварительно, файлов $($plan.Chain.Count)):"
-$plan.Chain | ForEach-Object { Write-Host "   $($_.FileName)  ($($_.Type), окончание $(Format-Point $_.End))" }
+$plan.Chain | ForEach-Object { Write-Host "   $($_.FileName)  ($($_.Type), окончание $(Format-Point $_.End))$(if ($_.SourcePath) { "  [локально: $($_.SourcePath)]" })" }
 Write-Host ''
 
 $action = "Отключить пользователей, $(if (-not $NoTailLog) { 'сделать бэкап хвоста журнала, ' })восстановить базу на $targetText и сделать полный бэкап"
@@ -231,13 +264,16 @@ try {
         WriteLog "Бэкап хвоста журнала создан и записан в метаданные: $tailName (окончание $(Format-Point $tail.End))"
     }
 
-    # Окончательная цепочка (с учётом бэкапа хвоста)
+    # Окончательная цепочка (с учётом бэкапа хвоста). Для локального полного бэкапа она уже известна.
     $stage = 'подбор цепочки'
-    $target = if ($Latest) { [datetime]::Parse((@($metadata | Sort-Object -Property End -Descending))[0].End, [cultureinfo]::InvariantCulture) } else { $StopAt }
-    $plan = Get-RestoreChain -Metadata $metadata -Target $target
-    Assert-ChainOk $plan $targetText
+    if (-not $LocalPath) {
+        $target = if ($Latest) { [datetime]::Parse((@($metadata | Sort-Object -Property End -Descending))[0].End, [cultureinfo]::InvariantCulture) } else { $StopAt }
+        $plan = Get-RestoreChain -Metadata $metadata -Target $target
+        Assert-ChainOk $plan $targetText
+    }
     foreach ($b in $plan.Chain) {
-        if (-not (Test-Path -LiteralPath (Join-Path $BackupDir $b.FileName))) { throw "Нет файла цепочки $($b.FileName) в $BackupDir" }
+        $src = if ($b.SourcePath) { $b.SourcePath } else { Join-Path $BackupDir $b.FileName }
+        if (-not (Test-Path -LiteralPath $src)) { throw "Нет файла цепочки $src" }
     }
     WriteLog "Цепочка восстановления базы $Db на $(Format-Point $plan.RestorePoint): $(($plan.Chain | ForEach-Object FileName) -join ', ')"
 
@@ -246,7 +282,7 @@ try {
     $n = 0
     foreach ($b in $plan.Chain) {
         $n++
-        $file = (Join-Path $BackupDir $b.FileName).Replace("'", "''")
+        $file = $(if ($b.SourcePath) { $b.SourcePath } else { Join-Path $BackupDir $b.FileName }).Replace("'", "''")
         if ($n -eq 1) {
             $prefix = if ($NoTailLog -and $state -and $state.state_desc -eq 'ONLINE') { "ALTER DATABASE $qDb SET SINGLE_USER WITH ROLLBACK IMMEDIATE;`n" } else { '' }
             $q = "${prefix}RESTORE DATABASE $qDb FROM DISK = N'$file' WITH FILE = 1, NORECOVERY, REPLACE, STATS = 10;"
@@ -297,7 +333,7 @@ try {
     } elseif ($stage -eq 'восстановление') {
         $st = 'неизвестно'
         try { $s = Get-DbState; $st = "$($s.state_desc), $($s.user_access_desc)" } catch { }
-        $msg += ". Состояние базы: $st. Исправьте причину и повторите запуск скрипта с -NoTailLog (хвост журнала уже сохранён в каталоге бэкапов)."
+        $msg += ". Состояние базы: $st. Исправьте причину и повторите запуск скрипта с -NoTailLog$(if ($LocalPath) { " -LocalPath $LocalPath" }) (хвост журнала уже сохранён в каталоге бэкапов)."
     } elseif ($stage -eq 'полный бэкап после восстановления') {
         $msg += ". База восстановлена, но полного бэкапа нет - запустите вручную: pwsh Backup.ps1 -Db $Db -type Full"
     }

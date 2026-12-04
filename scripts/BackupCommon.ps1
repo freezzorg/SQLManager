@@ -92,11 +92,45 @@ function Get-BackupDir([string]$Db) {
     return $dir
 }
 
-function Get-RetentionDays([string]$Db) {
+# Правило хранения базы: первое правило из Retention, шаблон которого подходит к имени.
+#   Days          - сколько дней хранить все бэкапы (восстановление на любой момент)
+#   MonthlyMonths - сколько месяцев хранить ежемесячный полный бэкап (0 - не хранить)
+function Get-RetentionPolicy([string]$Db) {
     foreach ($r in $script:Settings.Retention) {
-        if ($Db -like $r.Pattern) { return [int]$r.Days }
+        if ($Db -like $r.Pattern) {
+            return [pscustomobject]@{
+                Days          = [int]$r.Days
+                MonthlyMonths = if ($r.ContainsKey('MonthlyMonths')) { [int]$r.MonthlyMonths } else { 0 }
+            }
+        }
     }
-    return 7
+    return [pscustomobject]@{ Days = 7; MonthlyMonths = 0 }
+}
+
+function Get-RetentionDays([string]$Db) { return (Get-RetentionPolicy $Db).Days }
+
+# Ежемесячные полные бэкапы, которые хранятся дольше обычного срока.
+# Для каждого месяца не старше MonthlyMonths берётся полный бэкап (не copy-only), сделанный
+# в первое воскресенье месяца; если его нет (бэкап не удался или сделан в другой день) -
+# самый ранний полный бэкап этого месяца. Возвращает записи метаданных.
+function Get-MonthlyKeepers {
+    param([object[]]$Metadata, [int]$Months, [datetime]$Now = (Get-Date))
+
+    if ($Months -le 0) { return @() }
+    $since = $Now.AddMonths(-$Months)
+    $fulls = @(foreach ($m in $Metadata) {
+        if ($m.Type -ne 'Database' -or $m.IsCopyOnly -or -not $m.Start) { continue }
+        $start = [datetime]::Parse($m.Start, [cultureinfo]::InvariantCulture)
+        if ($start -lt $since) { continue }
+        [pscustomobject]@{ Entry = $m; Start = $start; Month = $start.ToString('yyyy-MM') }
+    })
+    if ($fulls.Count -eq 0) { return @() }
+    foreach ($g in @($fulls | Group-Object Month)) {
+        $firstSunday = @($g.Group | Where-Object { $_.Start.DayOfWeek -eq [DayOfWeek]::Sunday -and $_.Start.Day -le 7 } |
+                         Sort-Object Start | Select-Object -First 1)
+        $pick = if ($firstSunday.Count -gt 0) { $firstSunday[0] } else { @($g.Group | Sort-Object Start)[0] }
+        $pick.Entry
+    }
 }
 
 function Get-RestoreLockPath([string]$BackupDir) { return (Join-Path $BackupDir 'restore.lock') }
@@ -221,7 +255,7 @@ function Get-BackupFileEntry([string]$Path) {
     if ($h.Count -eq 0) { throw "RESTORE HEADERONLY не вернул данных для $Path" }
     $info = $h[-1]   # в файле один бэкап; если их несколько - последний
     $type = switch ([int]$info.BackupType) { 1 { 'Database' } 5 { 'Database Differential' } 2 { 'Transaction Log' } default { "Unknown ($($info.BackupType))" } }
-    return ConvertTo-MetaEntry ([PSCustomObject]@{
+    $entry = ConvertTo-MetaEntry ([PSCustomObject]@{
         FileName            = Split-Path -Path $Path -Leaf
         Start               = $info.BackupStartDate
         End                 = $info.BackupFinishDate
@@ -234,6 +268,9 @@ function Get-BackupFileEntry([string]$Path) {
         FirstRecoveryForkID = if ($info.FirstRecoveryForkID -is [DBNull]) { $null } else { "$($info.FirstRecoveryForkID)" }
         RecoveryForkID      = if ($info.RecoveryForkID -is [DBNull]) { $null } else { "$($info.RecoveryForkID)" }
     })
+    # Имя базы - только для проверок в скриптах; в backup_metadata.json не записывается (Save-Metadata его отбрасывает)
+    $entry | Add-Member -NotePropertyName DatabaseName -NotePropertyValue "$($info.DatabaseName)"
+    return $entry
 }
 
 function Test-ForkCompatible($Prev, $Next) {
@@ -324,16 +361,24 @@ function Invoke-DbBackup {
         # -Debug с псевдонимом -db, который конфликтует с -Db
         [string]$Db,
         [ValidateSet('Full', 'Differential', 'Log')][string]$Type,
-        [string]$Reason = ''
+        [string]$Reason = '',
+        # Каталог на локальном диске сервера вместо шары (экстренные работы: так быстрее).
+        # Файл в метаданные на шаре не записывается.
+        [string]$Directory = '',
+        # Бэкап COPY_ONLY (только для Full): не меняет базу для дифференциальных бэкапов
+        [switch]$CopyOnly
     )
     if (-not $Db -or -not $Type) { throw 'Invoke-DbBackup: не заданы -Db и -Type' }
-    $s   = $script:Settings
-    $dir = Get-BackupDir $Db
+    $s        = $script:Settings
+    $shareDir = Get-BackupDir $Db
+    $dir      = if ($Directory) { $Directory } else { $shareDir }
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
 
     $fileName = '{0}_{1}.{2}' -f $Db, (Get-Date -Format 'yyyyMMdd_HHmmss'), $script:Extension[$Type]
     $filePath = Join-Path $dir $fileName
     $why = if ($Reason) { " ($Reason)" } else { '' }
+    if ($CopyOnly) { $why += ' [COPY_ONLY]' }
+    if ($Directory) { $why += " [локально: $dir]" }
 
     $params = @{
         SqlInstance     = $s.SqlInstance
@@ -346,6 +391,7 @@ function Invoke-DbBackup {
         Verify          = $true
         EnableException = $true
     }
+    if ($CopyOnly -and $Type -eq 'Full') { $params.CopyOnly = $true }
     try {
         $result = Backup-DbaDatabase @params
         $verified = Get-OptionalProperty $result 'Verified'
@@ -356,6 +402,11 @@ function Invoke-DbBackup {
         WriteLog "${msg}`n$_"
         Send-Telegram 'DISASTER' "${msg}: $($_.Exception.Message)"
         throw
+    }
+
+    if ($Directory) {
+        WriteLog "Файл $filePath оставлен на локальном диске и в метаданные на шаре не записан"
+        return [PSCustomObject]@{ FileName = $fileName; Path = $filePath }
     }
 
     if (Test-SystemDb $Db) { return $null }

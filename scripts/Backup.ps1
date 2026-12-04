@@ -8,6 +8,11 @@
 #   pwsh Backup.ps1 -Db enterprise -type Full -delete -DryRun   # только показать, что будет удалено
 #   pwsh Backup.ps1 -Db msdb -type Full -delete
 #
+# Экстренные работы - полный бэкап на локальный диск сервера (быстрее, чем на шару):
+#   pwsh Backup.ps1 -Db enterprise -type Full -LocalPath D:\Backup
+# Делается с COPY_ONLY и в метаданные на шаре не записывается, цепочку на шаре не меняет.
+# Восстановление из него: Restore-Production.ps1 -Database enterprise -LocalPath D:\Backup
+#
 # Перед первым запуском:
 #   Install-Module -Name DBATools -AllowClobber
 #   скопировать backup-settings.example.psd1 в backup-settings.psd1 и заполнить
@@ -22,6 +27,7 @@ Param (
     [string]$type = 'Log',
     [switch]$delete,
     [switch]$DryRun,     # с -delete: ничего не удалять, только записать в лог, что было бы удалено
+    [string]$LocalPath = '',   # только с -type Full: каталог на локальном диске сервера вместо шары
     [switch]$confirm     # оставлен для совместимости со старыми заданиями, не используется
 )
 
@@ -52,8 +58,10 @@ try {
 # и удаляем всё, что начато раньше якоря. Цепочка от якоря остаётся целой, поэтому восстановить
 # базу можно на любой момент в пределах срока хранения. Заодно удаляются файлы бэкапов без метаданных,
 # изменённые раньше якоря.
+# MonthlyMonths > 0: ежемесячные полные бэкапы (первое воскресенье месяца) за последние MonthlyMonths
+# месяцев не удаляются. Из них базу можно восстановить на момент окончания бэкапа.
 function Remove-OldBackups {
-    param([string]$BackupDir, [datetime]$CutoffDate, [switch]$DryRun)
+    param([string]$BackupDir, [datetime]$CutoffDate, [int]$MonthlyMonths = 0, [switch]$DryRun)
 
     $prefix   = if ($DryRun) { '[DRY-RUN] ' } else { '' }
     $metadata = @(Read-Metadata $BackupDir)
@@ -74,7 +82,15 @@ function Remove-OldBackups {
     }
     WriteLog "${prefix}Граница хранения $($CutoffDate.ToString('dd.MM.yyyy HH:mm')), якорь $($anchor.FileName): удаляются бэкапы, начатые раньше $($anchor.Start)"
 
-    $toRemove = @($metadata | Where-Object { $_.Start -lt $anchor.Start } | ForEach-Object FileName)
+    $keep = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($m in @(Get-MonthlyKeepers -Metadata $metadata -Months $MonthlyMonths)) {
+        if ($m.Start -lt $anchor.Start -and (Test-Path -LiteralPath (Join-Path $BackupDir $m.FileName))) {
+            [void]$keep.Add($m.FileName)
+            WriteLog "${prefix}Сохраняется ежемесячный полный бэкап: $($m.FileName)"
+        }
+    }
+
+    $toRemove = @($metadata | Where-Object { $_.Start -lt $anchor.Start -and -not $keep.Contains($_.FileName) } | ForEach-Object FileName)
     $known    = [System.Collections.Generic.HashSet[string]]::new([string[]]@($metadata | ForEach-Object FileName), [StringComparer]::OrdinalIgnoreCase)
     $anchorStart = [datetime]::Parse($anchor.Start, [cultureinfo]::InvariantCulture)
     $untracked = @(Get-ChildItem -LiteralPath $BackupDir -File |
@@ -142,6 +158,21 @@ if ($Db -eq '') {
 $Db        = Resolve-DbName $Db
 $BackupDir = Get-BackupDir $Db
 
+# Полный бэкап на локальный диск (экстренные работы). COPY_ONLY: не становится базой для
+# дифференциальных бэкапов, поэтому цепочка на шаре не меняется. В метаданные на шаре не записывается.
+$backupOptions = @{}
+if ($LocalPath) {
+    $problem = $null
+    if ($type -ne 'Full') { $problem = 'на локальный диск делается только полный бэкап (-type Full)' }
+    elseif ($delete) { $problem = 'ключи -LocalPath и -delete вместе не используются' }
+    elseif (-not (Test-Path -LiteralPath $LocalPath -PathType Container)) { $problem = "нет каталога $LocalPath" }
+    if ($problem) {
+        WriteLog "Бэкап $type базы $Db не выполнен: $problem"
+        exit 1
+    }
+    $backupOptions = @{ Directory = $LocalPath; CopyOnly = $true }
+}
+
 # Идёт восстановление рабочей базы (Restore-Production.ps1) - бэкапы этой базы пропускаем
 $restoreLock = Get-RestoreLockPath $BackupDir
 if (Test-Path -LiteralPath $restoreLock) {
@@ -160,7 +191,7 @@ $exitCode = 0
 try {
     $lock = Enter-DbLock $Db
     try {
-        $null = Invoke-DbBackup -Db $Db -Type $type
+        $null = Invoke-DbBackup -Db $Db -Type $type @backupOptions
     } catch {
         # Ошибки самого BACKUP уже записаны в Invoke-DbBackup; здесь фиксируем любые, с местом возникновения
         WriteLog "Бэкап $type базы $Db не выполнен: $_ ($($_.InvocationInfo.PositionMessage -replace '\s+', ' '))"
@@ -169,14 +200,16 @@ try {
 
     # Удаляем старые бэкапы и связанные метаданные, если задан флаг (и только после успешного бэкапа)
     if ($delete -and $exitCode -eq 0) {
-        $daysToKeep = Get-RetentionDays $Db
+        $policy     = Get-RetentionPolicy $Db
+        $daysToKeep = $policy.Days
         $cutoffDate = (Get-Date).AddDays(-$daysToKeep)
+        $monthly    = if ($policy.MonthlyMonths -gt 0) { ", ежемесячные полные - $($policy.MonthlyMonths) мес." } else { '' }
         if (Test-SystemDb $Db) {
             Remove-OldSystemBackups -Path $BackupDir -CutoffDate $cutoffDate -Database $Db -DryRun:$DryRun
         } else {
-            Remove-OldBackups -BackupDir $BackupDir -CutoffDate $cutoffDate -DryRun:$DryRun
+            Remove-OldBackups -BackupDir $BackupDir -CutoffDate $cutoffDate -MonthlyMonths $policy.MonthlyMonths -DryRun:$DryRun
         }
-        WriteLog "Удаление старых бэкапов завершено (база $Db, хранение $daysToKeep дней)"
+        WriteLog "Удаление старых бэкапов завершено (база $Db, хранение $daysToKeep дней$monthly)"
     }
 } catch {
     WriteLog "Ошибка выполнения скрипта для базы ${Db}: $_ ($($_.InvocationInfo.PositionMessage -replace '\s+', ' '))"
