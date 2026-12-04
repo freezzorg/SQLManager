@@ -29,6 +29,24 @@ if (-not $Db) {
 $Db = Resolve-DbName $Db
 if (-not $BackupDir) { $BackupDir = Get-BackupDir $Db }
 
+# Заголовки файлов читает SQL Server (RESTORE HEADERONLY) под учётной записью, от которой запущен скрипт.
+# Нужны вход на сервер и право CREATE DATABASE (роль dbcreator или sysadmin); проверяем до начала работы.
+$who = "$env:USERDOMAIN\$env:USERNAME"
+try {
+    $acc = @(Invoke-DbaQuery -SqlInstance $Settings.SqlInstance -Database master -EnableException -QueryTimeout 60 -Query `
+        "SELECT SUSER_SNAME() AS LoginName, HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE') AS CanCreate")[0]
+} catch {
+    Write-Host "Не удалось подключиться к $($Settings.SqlInstance) под учётной записью ${who}: $($_.Exception.Message)"
+    Write-Host 'Запустите скрипт от учётной записи, у которой есть вход на этот SQL Server (например, служебной, от которой работают задания),'
+    Write-Host "или создайте вход: CREATE LOGIN [$who] FROM WINDOWS; ALTER SERVER ROLE dbcreator ADD MEMBER [$who];"
+    exit 1
+}
+if (-not $acc.CanCreate) {
+    Write-Host "У входа $($acc.LoginName) на $($Settings.SqlInstance) нет права CREATE DATABASE: SQL Server не даст прочитать заголовки бэкапов."
+    Write-Host "Добавьте вход в роль dbcreator: ALTER SERVER ROLE dbcreator ADD MEMBER [$($acc.LoginName)];"
+    exit 1
+}
+
 $lock = Enter-DbLock $Db
 try {
     $backupFiles = @(Get-ChildItem -LiteralPath $BackupDir -File | Where-Object { $_.Extension -in '.bak', '.diff', '.trn' })
@@ -56,7 +74,8 @@ try {
         }
     }
 
-    $removed = $metadata.Count - @($metadata | Where-Object { $_.FileName -in $backupFiles.Name }).Count
+    $fileNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@($backupFiles.Name), [StringComparer]::OrdinalIgnoreCase)
+    $removed = @($metadata | Where-Object { -not $fileNames.Contains($_.FileName) }).Count
     Save-Metadata $BackupDir $newMeta
     Write-Host "Добавлено: $added, обновлено: $refreshed, удалено записей без файлов: $removed, ошибок чтения: $failed"
     Write-Host "Готово! backup_metadata.json актуален: $(Get-MetaFile $BackupDir)"
